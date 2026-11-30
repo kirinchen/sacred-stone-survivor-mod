@@ -279,7 +279,7 @@ static void rg_draw(HDC dc);
 static int  rg_money_now(void);
 static int  rg_input(UINT m, WPARAM w, LPARAM l);
 static void rg_patch_call(unsigned site, unsigned expect, void *fn);
-static int g_title_slot;      /* 從標題開局時讀哪一格存檔(rogue.c 的 title_save_slot 選);-1 = 沒有存檔 → 開新遊戲 */
+static int title_save_slot(void); static int g_title_slot;      /* 從標題開局時讀哪一格存檔(rogue.c 的 title_save_slot 選);-1 = 沒有存檔 → 開新遊戲 */
 static int g_ng_step, g_ng_busy, g_ng_timeout_ms = 300000, g_ng_started, g_ng_try; static DWORD g_ng_t, g_ng_t0, g_game_blt_t;
 static void ng_box_present(void);
 static void ng_paint_box(HDC dc);
@@ -2035,7 +2035,11 @@ static void map_tick(void) {
                 return; }
             if (!sb || I32(sb, 0x50) <= 0) { mlog("goto_map: refused - no live player (dead / game over?)"); g_goto_id = -1; return; }
         }
-        if (g_ng_busy) { g_ng_busy = 0; mlog("goto_map: new game ready after %us", (now - g_ng_t0) / 1000); }
+        if (g_ng_busy) { g_ng_busy = 0; mlog("goto_map: new game ready after %us", (now - g_ng_t0) / 1000);
+            /* 新遊戲剛開好 → 叫原作的自動存檔 0x425b10(app)(寫 saves\exsave99.sav,同步寫完)。下次開局 title_save_slot 就找得到,不用再跑 2–3 分鐘
+             * (Kirin 2026-11-30:重開遊戲「又開始 init」—— 模組換圖時關掉了原作的自動存檔,原作從來沒存過) */
+            __try { ((void (__fastcall *)(void *, int, int))0x41b040)(sc, 0, 0x14); ((void (__fastcall *)(void *))0x425b10)(GAME_APP);      /* 照原作 0x416530 的順序:先截存檔縮圖到第 0x14 格,再存 */ mlog("goto_map: saved the new game (next start finds slot 0x%x)", title_save_slot());      /* g_title_slot 不改:這一局的開局逾時還要照新遊戲的 300 秒算 */ }
+            __except (EXCEPTION_EXECUTE_HANDLER) { mlog("goto_map: save after new game faulted %08lx", GetExceptionCode()); } }
         rg_before_goto();
         g_goto_from = cur_stage_id(); g_goto_t0 = now; g_goto_watch = 1; g_goto_loaded = 0;
         autosave_patch(1);
@@ -2086,6 +2090,7 @@ static void cmd_tick(void) {
             if (sb_ && a >= 1 && a <= g_slot_n + 1 && a <= SLOT_MAX && (knows_move(sb_, b) || game_learn(sb_, 0, b))) { if (a > g_slot_n) slot_add(b); else g_slot_id[a - 1] = b; power_set(b); mlog("slot %d = move %d (slots %d)", a, b, g_slot_n); } }      /* a = 目前格數 + 1 → 加一格 */
         else if (!strncmp(line, "rgreset", 7)) { int i_; power_restore(); g_rank_n = 0; g_evo_nmap = 0; for (i_ = 0; i_ < g_slot_n; i_++) power_set(g_slot_id[i_]); mlog("rgreset: ranks / evolve floors cleared"); }      /* 測試:清掉這局的升階與進化墊底 */
         else if (sscanf(line, "rgrank %i %i", &a, &b) == 2) { if (a >= 1 && a <= g_slot_n) { rank_set(g_slot_id[a - 1], b); power_set(g_slot_id[a - 1]); mlog("rank: move %d -> lv %d", g_slot_id[a - 1], b); } }
+        else if (sscanf(line, "rgcap0 %i", &a) == 1) { g_rg_cap0 = a; mlog("rogue cap (map 1) %d", a); }
         else if (sscanf(line, "rgcap %i", &a) == 1) { g_rg_cap = a; mlog("rogue cap %d", a); }
         else if (sscanf(line, "rgfx %i", &a) == 1) { g_fx_cap = a; mlog("fx cap %d", a); }
         else if (sscanf(line, "wasd %i", &a) == 1) { g_wasd = a; mlog("wasd %d", a); }

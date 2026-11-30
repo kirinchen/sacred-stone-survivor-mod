@@ -106,7 +106,7 @@ static int rg_elite_id[4], rg_elite_n, rg_boss_id, rg_boss_on, rg_boss_chr, rg_b
 static int rg_seen[OBJ_SLOTS];
 static int rg_ranged_alive, rg_tpl_ranged[SURV_MAX_TPL], g_ranged_cap = 10;      /* 遠程怪(stat+0x78 > 0)場上最多幾隻:牠們停在射程外不靠近,主角砍不到,會越積越多把場上名額佔滿 */
 static int g_boss_hpx = 22, g_elite_hpx = 5, g_mp_drop = 8, g_boss_atkx = 130;
-static int g_rg_cap = 35, g_mob_atkx = 130, g_fx_cap = 60, rg_fx_alive, rg_fx_max, rg_fx_culled, rg_drop_alive;      /* 場上怪上限(原本 80;57 隻同時打主角時特效物件 183 個、44 fps)→ 少而強:上限 50、小怪攻 ×1.3 */
+static int g_rg_cap0 = 22, g_rg_cap = 35, g_mob_atkx = 130, g_fx_cap = 60, rg_fx_alive, rg_fx_max, rg_fx_culled, rg_drop_alive;      /* 場上怪上限(原本 80;57 隻同時打主角時特效物件 183 個、44 fps)→ 少而強:上限 50、小怪攻 ×1.3 */
 static short *rg_ai_p, rg_ai_cast;
 static struct { int id, base; } rg_bmove[12]; static int rg_nbmove, g_boss_skill = 25;      /* 頭目的招:威力壓到 g_boss_skill%(實測一發 252,主角命 600;跟頭目的攻擊力無關),結束還原 */
 static int g_hud_refresh = 1;
@@ -704,6 +704,7 @@ static void rg_play_tick(unsigned char **t, unsigned char *pl, DWORD now) {
         g_surv_wave++;
         alive = g_nenemy; n = 3 + ms / 30000; if (rg_boss_on) n /= 2;
         cap = 30 + ms / 8000; if (cap > g_surv_cap) cap = g_surv_cap; if (cap > g_rg_cap) cap = g_rg_cap; if (rg_boss_on && cap > 30) cap = 30;      /* 頭目戰:場上小怪壓到 45 隻以下 */
+        if (rg_map == 0) { if (cap > g_rg_cap0) cap = g_rg_cap0; if (n > 5) n = 5; }      /* 第 1 張圖後期太多怪(Kirin 2026-11-30:「第一關後期太多怪了,少一點」):場上上限 35 → g_rg_cap0、每波最多 5 隻 */
         if (alive + n > cap) n = cap - alive;
         for (i = 0, k = 0; i < n; ) {
             int c = n - i < 4 ? n - i : 4, j = (g_surv_wave + i) % g_surv_ntpl, q, got;
