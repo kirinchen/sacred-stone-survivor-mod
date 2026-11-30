@@ -1489,9 +1489,10 @@ static int g_force565 = 1;
 typedef HRESULT (__stdcall *gas_t)(void *self, void *caps, void **out);
 typedef HRESULT (__stdcall *lock_t2)(void *self, RECT *r, void *desc, DWORD fl, void *ev);
 typedef HRESULT (__stdcall *unlock_t2)(void *self, void *p);
-static struct { void **vt; blt_t blt; flip_t flip; bltfast_t bltfast; gas_t gas; lock_t2 lock; unlock_t2 unlock; } g_svt[8];
+static struct { void **vt; blt_t blt; flip_t flip; bltfast_t bltfast; gas_t gas; lock_t2 lock; unlock_t2 unlock; getdc_t getdc; reldc_t reldc; } g_svt[8];
 static void *g_backbuf; static int g_gas_log, g_lock_log, g_blt_seen, g_in_ovl, g_fs_log; static DWORD g_movie_blt_t;
 static void hook_surface(void *s);
+static int g_fs_lockn, g_fs_flip; static int fs_ready(void); static void fs_present(void);      /* 全螢幕防閃(見 my_lock 前) */
 static int g_blt_log, g_bfast_log, g_flip_log;      /* 前幾次送上主畫面的參數寫進 log(全螢幕 / 別的解析度怎麼畫,查問題用) */
 static struct { void **vt; csurf_t cs; } g_dvt[8];
 
@@ -1614,7 +1615,9 @@ static void overlay_on_dc(void *surf, RECT *sr) {
 static void ng_box_blit(HDC mdc) {      /* 記憶體 DC(640×480 座標)裡的提示框貼到畫面 */
     HDC dc; RECT rc;
     if (g_primary && !g_blt_seen) {      /* 全螢幕:主畫面就是 640×480(只在主執行緒做) */
+        int o_ = g_in_ovl; g_in_ovl = 1;
         if (((getdc_t)VT(g_primary)[17])(g_primary, &dc) == 0) { BitBlt(dc, 70, 150, 500, 150, mdc, 70, 150, SRCCOPY); ((reldc_t)VT(g_primary)[26])(g_primary, dc); }
+        g_in_ovl = o_;
     } else if ((dc = GetDC(g_hwnd)) != NULL) {
         GetClientRect(g_hwnd, &rc); SetStretchBltMode(dc, HALFTONE);
         StretchBlt(dc, 70 * rc.right / 640, 150 * rc.bottom / 480, 500 * rc.right / 640, 150 * rc.bottom / 480, mdc, 70, 150, 500, 150, SRCCOPY);
@@ -1655,6 +1658,7 @@ static HRESULT __stdcall my_blt(void *self, RECT *dr, void *src, RECT *sr, DWORD
 /* 暫停中原作不出新畫面:把 overlay 重畫到上一幀的 back buffer,再照上一次的參數 Blt 一次 */
 static void ui_present(void) {
     int i; HDC dc;
+    if (g_fs_lockn && !g_in_ovl && fs_ready()) { fs_present(); return; }      /* 全螢幕防閃:暫存畫面 + overlay 一次貼上 */
     if (g_primary && !g_blt_seen && !g_in_ovl) {      /* 全螢幕:直接畫在主畫面 */
         g_in_ovl = 1;
         __try { if (((getdc_t)VT(g_primary)[17])(g_primary, &dc) == 0) { draw_overlay(dc); ((reldc_t)VT(g_primary)[26])(g_primary, dc); } } __except (EXCEPTION_EXECUTE_HANDLER) { }
@@ -1680,14 +1684,54 @@ static HRESULT __stdcall my_gas(void *self, void *caps, void **out) {
     if (hr == 0 && self == g_primary && out && *out) { g_backbuf = *out; hook_surface(*out); }
     return hr;
 }
+/* 全螢幕防閃(Kirin 2026-11-30:「選單會閃」):原作 Lock 主畫面直接寫像素,模組等它 Unlock 才把選單 / HUD 畫上去
+ * → 每一幀中間都有一段只有原作畫面、沒有選單 → 閃。改成:原作 Lock / GetDC 主畫面時給它系統記憶體的暫存畫面 g_fs_s;
+ * Unlock / ReleaseDC 時複製到合成畫面 g_fs_c、畫上 overlay,再一次 Blt 到主畫面。主畫面遺失(Alt-Tab)時不轉,讓原作自己 Restore。
+ * 測試指令 `fsshadow 0` 回到舊做法。 */
+static int g_fs_shadow = 1, g_fs_fail, g_fs_locked, g_fs_dcing, g_fs_dcn, g_fs_n; static void *g_fs_dd, *g_fs_s, *g_fs_c; static csurf_t g_fs_cs;
+typedef HRESULT (__stdcall *gsd_t)(void *self, void *desc);
+typedef HRESULT (__stdcall *islost_t)(void *self);
+static int fs_ready(void) {
+    if (!g_fs_shadow || g_fs_fail || !g_fs_flip || !g_primary || g_blt_seen || !g_fs_dd || !g_fs_cs) return 0;
+    if (!g_fs_s) {
+        unsigned char d[108]; HRESULT h1 = -1, h2 = -1; int w = 0, h = 0;
+        memset(d, 0, sizeof d); *(DWORD *)d = 108;
+        __try {
+            if (((gsd_t)VT(g_primary)[22])(g_primary, d)) { g_fs_fail = 1; mlog("fs shadow: GetSurfaceDesc failed -> off"); return 0; }
+            w = *(int *)(d + 12); h = *(int *)(d + 8);
+            *(DWORD *)(d + 4) = 1 | 2 | 4 | 0x1000; memset(d + 16, 0, 56); *(DWORD *)(d + 104) = 0x40 | 0x800;      /* CAPS|HEIGHT|WIDTH|PIXELFORMAT(照主畫面);OFFSCREENPLAIN|SYSTEMMEMORY */
+            h1 = g_fs_cs(g_fs_dd, d, &g_fs_s, NULL); h2 = g_fs_cs(g_fs_dd, d, &g_fs_c, NULL);
+        } __except (EXCEPTION_EXECUTE_HANDLER) { h1 = -2; }
+        mlog("fs shadow: %dx%d -> %08lx %08lx", w, h, h1, h2);
+        if (h1 || h2) { g_fs_fail = 1; g_fs_s = g_fs_c = NULL; return 0; }
+    }
+    return 1;
+}
+static HRESULT fs_blt(void *dst, void *src) { int i = svt_find(VT(dst)); blt_t f = i >= 0 ? g_svt[i].blt : (blt_t)VT(dst)[5]; return f(dst, NULL, src, NULL, 0x01000000 /* DDBLT_WAIT */, NULL); }
+static void fs_present(void) {
+    HDC dc;
+    g_in_ovl = 1;
+    __try {
+        fs_blt(g_fs_c, g_fs_s);
+        if (g_overlay && ((getdc_t)VT(g_fs_c)[17])(g_fs_c, &dc) == 0) { draw_overlay(dc); ((reldc_t)VT(g_fs_c)[26])(g_fs_c, dc); }
+        if (g_shot[0]) { save_locked(g_fs_c, g_shot); g_shot[0] = 0; }
+        if (fs_blt(g_primary, g_fs_c) == 0) g_fs_n++;
+        frame_mark();
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_fs_fail = 1; mlog("fs shadow: present fault -> off"); }
+    g_in_ovl = 0;
+}
+static int fs_redirect(void *self) { return self == g_primary && !g_in_ovl && fs_ready() && ((islost_t)VT(self)[24])(self) == 0; }
 static HRESULT __stdcall my_lock(void *self, RECT *r, void *desc, DWORD fl, void *ev) {
     int i = svt_find(VT(self));
     if (g_lock_log < 6) { g_lock_log++; mlog("Lock self=%p primary=%p back=%p", self, g_primary, g_backbuf); }
+    if (!g_fs_locked && fs_redirect(self)) { int j = svt_find(VT(g_fs_s)); HRESULT h = (j >= 0 ? g_svt[j].lock : (lock_t2)VT(g_fs_s)[25])(g_fs_s, r, desc, fl, ev); if (h == 0) { g_fs_locked = 1; g_fs_lockn++; return 0; } }
     return g_svt[i].lock(self, r, desc, fl, ev);
 }
 /* 全螢幕:原作直接 Lock 主畫面寫像素(不經 Blt / Flip)→ 在它 Unlock 之後把 overlay 畫上主畫面 */
 static HRESULT __stdcall my_unlock(void *self, void *p) {
-    int i = svt_find(VT(self)); HRESULT hr = g_svt[i].unlock(self, p);
+    int i, j; HRESULT hr;
+    if (self == g_primary && g_fs_locked) { j = svt_find(VT(g_fs_s)); hr = (j >= 0 ? g_svt[j].unlock : (unlock_t2)VT(g_fs_s)[32])(g_fs_s, p); g_fs_locked = 0; fs_present(); return hr; }
+    i = svt_find(VT(self)); hr = g_svt[i].unlock(self, p);
     if (self == g_primary && !g_blt_seen && !g_in_ovl) {
         g_in_ovl = 1;
         __try { HDC dc; if (g_overlay && ((getdc_t)VT(self)[17])(self, &dc) == 0) {
@@ -1699,6 +1743,16 @@ static HRESULT __stdcall my_unlock(void *self, void *p) {
         g_in_ovl = 0;
     }
     return hr;
+}
+static HRESULT __stdcall my_getdc(void *self, HDC *dc) {      /* 全螢幕防閃:原作用 GDI 畫主畫面時也轉到暫存畫面 */
+    int i = svt_find(VT(self));
+    if (!g_fs_dcing && g_fs_lockn && fs_redirect(self)) { int j = svt_find(VT(g_fs_s)); HRESULT h = (j >= 0 ? g_svt[j].getdc : (getdc_t)VT(g_fs_s)[17])(g_fs_s, dc); if (h == 0) { g_fs_dcing = 1; g_fs_dcn++; return 0; } }
+    return g_svt[i].getdc(self, dc);
+}
+static HRESULT __stdcall my_releasedc(void *self, HDC dc) {
+    int i = svt_find(VT(self));
+    if (self == g_primary && g_fs_dcing) { int j = svt_find(VT(g_fs_s)); HRESULT h = (j >= 0 ? g_svt[j].reldc : (reldc_t)VT(g_fs_s)[26])(g_fs_s, dc); g_fs_dcing = 0; fs_present(); return h; }
+    return g_svt[i].reldc(self, dc);
 }
 static HRESULT __stdcall my_flip(void *self, void *ovr, DWORD fl) {
     int i = svt_find(VT(self));
@@ -1717,6 +1771,8 @@ static void hook_surface(void *s) {
         g_svt[i].gas = (gas_t)patch_ptr(&vt[12], (void *)my_gas);
         g_svt[i].lock = (lock_t2)patch_ptr(&vt[25], (void *)my_lock);
         g_svt[i].unlock = (unlock_t2)patch_ptr(&vt[32], (void *)my_unlock);
+        g_svt[i].getdc = (getdc_t)patch_ptr(&vt[17], (void *)my_getdc);
+        g_svt[i].reldc = (reldc_t)patch_ptr(&vt[26], (void *)my_releasedc);
         mlog("hooked surface vtable %p", vt);
         return;
     }
@@ -1744,7 +1800,7 @@ static HRESULT __stdcall my_createsurface(void *self, void *desc, void **out, vo
     if (hr == 0 && out && *out) {
         DWORD caps = *(DWORD *)((char *)desc + 104);       /* DDSURFACEDESC(2).ddsCaps.dwCaps */
         hook_surface(*out);
-        if (caps & 0x200) { g_primary = *out; mlog("primary surface %p", g_primary); }
+        if (caps & 0x200) { g_primary = *out; g_fs_dd = self; g_fs_cs = real; g_fs_flip = (caps & 0x10) != 0;      /* 全螢幕才有 flip chain(caps 0x218);視窗模式的主畫面是整個桌面,不能轉 */ mlog("primary surface %p", g_primary); }
         else if ((*(DWORD *)((char *)desc + 4) & 6) == 6 && (*(int *)((char *)desc + 12) > 640 || *(int *)((char *)desc + 8) > 480)) { g_big_surf[g_big_n++ & 7] = *out; }
     }
     return hr;
@@ -2033,6 +2089,7 @@ static void cmd_tick(void) {
         else if (sscanf(line, "rgcap %i", &a) == 1) { g_rg_cap = a; mlog("rogue cap %d", a); }
         else if (sscanf(line, "rgfx %i", &a) == 1) { g_fx_cap = a; mlog("fx cap %d", a); }
         else if (sscanf(line, "wasd %i", &a) == 1) { g_wasd = a; mlog("wasd %d", a); }
+        else if (sscanf(line, "fsshadow %i", &a) == 1) { g_fs_shadow = a; mlog("fsshadow=%d (locks redirected %d, dc %d, presents %d, fail %d)", a, g_fs_lockn, g_fs_dcn, g_fs_n, g_fs_fail); }
         else if (sscanf(line, "castfix %i", &a) == 1) { g_castfix = a; mlog("castfix=%d (refused %d, lock broken %d)", a, g_refuse_n, g_lockbreak_n); }
         else if (sscanf(line, "bot %i", &a) == 1) { g_bot = a; mlog("bot=%d (attack orders %d, right clicks %d)", a, g_bot_atk, g_bot_rc); }
         else if (sscanf(line, "manual %i", &a) == 1) { g_manual = a; mlog("manual mode=%d", a); }
