@@ -723,7 +723,7 @@ static struct { int id, ms; } g_cd_ovr[16]; static int g_cd_novr;
 static int g_atk_mode = 1, g_swing_ms = 550, g_swing_range = 60, g_swing_max = 3, g_swing_anim = 1, g_swing_hit = 1, g_swing_tgt = 0;
 static int g_sw_n, g_sw_hit, g_sw_kill, g_sw_miss, g_sw_slide;
 static struct { int n, walk, lock, px, lx, ly; } g_mv;       /* 量「邊砍邊走」:走了幾 px、幾成時間在走 / 被動作鎖住 */
-static void slots_init(unsigned char *sb);
+static void slots_init(unsigned char *sb); static void fld_reset(unsigned char *pl);
 static void cast_hook_install(void);
 static void atk_hook_install(void);
 /* 可調:升級可學的招、可換的武器(id 由 moves / items 指令列出來後挑的) */
@@ -812,7 +812,7 @@ static void v1_reset(void) {
         if (g_rg) { I32(sb, 0x5c) = I32(sb, 0x5c) * g_mp_maxx / 100; if (I32(sb, 0x5c) > 999) I32(sb, 0x5c) = 999; I32(sb, 0x58) = I32(sb, 0x5c); g_mp_regen = g_mp_regen_rg; mlog("rogue mp: max %d regen %d/s, move cost x%d%% (cap %d)", I32(sb, 0x5c), g_mp_regen, g_mp_cost_pct, g_mp_cost_cap); }
     }
     g_lv = 1; g_xp = 0; g_xp_next = 5; g_xp_kills0 = 0; g_menu = 0; g_pause_ms = 0;
-    if (sb) slots_init(sb); cast_hook_install(); atk_hook_install();
+    if (sb) slots_init(sb); cast_hook_install(); atk_hook_install(); fld_reset(pl);
     g_sw_n = g_sw_hit = g_sw_kill = g_sw_miss = g_sw_slide = 0; memset(&g_mv, 0, sizeof g_mv);
     memset(g_upg_lv, 0, sizeof g_upg_lv); g_rank_n = 0; g_wasd = 0; g_evo_nmap = 0; g_sel_slot = 0; g_hot_saved = 0; wasd_patch(!g_manual);
     g_cast_ms = 4000; g_mp_regen = g_rg ? g_mp_regen_rg : 3; g_hp_regen = 2; g_cast_n = g_atk_n = 0; g_weapon_i = 0;
@@ -869,6 +869,20 @@ static void slots_init(unsigned char *sb) {
  * 模組自動放招、玩家右鍵、原作「收招後自動放」三條路都呼叫 0x446e80,都會經過這裡。 */
 static g_cast_t g_cast_tramp;
 static int g_refuse_n, g_castfix = 1, g_lockbreak_n;
+/* 場上招式清單(obj+0x1d8..0x1dc):原作放招時加進去(0x446f30 → 0x442b60),只有招式腳本最後的指令 0x146(0x43f9f0 → 0x442d30)會拿掉。
+ * 腳本中途被打斷(受創、被模組解開動作鎖、目標消失)就永遠留著 → 之後每次放都被拒絕(why=field),看起來像招式放幾次就壞掉。
+ * 原作一場戰鬥很短看不出來;倖存者一局 10 分鐘會越積越多(玩家回報 2026-12-03)。→ 模組記每招進場時間,超過 g_fld_max 還在就當卡住、拿掉再放。
+ * 正常在場上多久(實測):多數 1.6–4.6 秒;五行劍陣 25、一劍令紅塵 68 是留在場上的陣,10–17 秒 → 門檻:陣類(fld_long)20 秒、其他 8 秒。 */
+#define FLD_N 512
+static int fld_long(int id) { switch (id) { case 5: case 25: case 53: case 56: case 57: case 59: case 62: case 63: case 64: case 65: case 67: case 68: case 69: case 71: case 72: case 75: return 1; } return 0; }      /* 原作 0x446f30 固定列的「陣」類(不看招式種類都進清單) */
+static DWORD g_fld_t[FLD_N]; static int g_fld_max = 8000, g_fld_max_long = 20000, g_fld_fix_n, g_fld_long;
+static int fld_has(unsigned char *pl, int id) { int *b = *(int **)(pl + 0x1d8), *e = *(int **)(pl + 0x1dc); for (; b && b < e; b++) if (*b == id) return 1; return 0; }
+static void fld_reset(unsigned char *pl) {      /* 開局:清掉上一局 / 劇情留下的場上招式 */
+    int *b, *e;
+    memset(g_fld_t, 0, sizeof g_fld_t); g_fld_fix_n = 0; g_fld_long = 0;
+    if (!pl) return; b = *(int **)(pl + 0x1d8); e = *(int **)(pl + 0x1dc);
+    if (b && e > b) { mlog("field: cleared %d stale move(s) at run start (first %d)", (int)(e - b), *b); *(int **)(pl + 0x1dc) = b; }
+}
 static void __fastcall my_cast(void *obj, int edx_, int idx, int tid, int wx, int wy) {
     unsigned char *pl = (unsigned char *)obj, *sb; int id = 0, s, mp0; DWORD now = GetTickCount();
     if (!g_surv || !g_cd_on || I32(pl, 0xfc) != g_surv_lead || !(sb = *(unsigned char **)(pl + 0x1a4))) { g_cast_tramp(obj, 0, idx, tid, wx, wy); return; }
@@ -888,7 +902,14 @@ static void __fastcall my_cast(void *obj, int edx_, int idx, int tid, int wx, in
     }
     if (s < 0 || (CD_TIMED && (int)(now - g_slot_ready[s]) < 0)) { g_cd_block++; return; }
     mp0 = I32(sb, 0x58);
-    g_cast_tramp(obj, 0, idx, tid, wx, wy);
+    { int in_ = id > 0 && id < FLD_N && fld_has(pl, id);
+      if (in_ && !g_fld_t[id]) g_fld_t[id] = now;      /* 不知道什麼時候進場的 → 從現在開始算 */
+      if (in_ && g_fld_max && (int)(now - g_fld_t[id]) > (fld_long(id) ? g_fld_max_long : g_fld_max)) {
+          __try { ((void (__fastcall *)(void *, int, int))0x442d30)(pl, 0, id); } __except (EXCEPTION_EXECUTE_HANDLER) { }
+          g_fld_fix_n++; mlog("field: move %d stuck on field %d ms (script never ended) -> removed (%d this run)", id, (int)(now - g_fld_t[id]), g_fld_fix_n); g_fld_t[id] = 0; in_ = 0; }
+      else if (!in_ && id > 0 && id < FLD_N && g_fld_t[id]) { int d_ = (int)(now - g_fld_t[id]); if (d_ > g_fld_long) { g_fld_long = d_; mlog("field: move %d left field normally, <= %d ms (longest seen)", id, d_); } g_fld_t[id] = 0; }
+      g_cast_tramp(obj, 0, idx, tid, wx, wy);
+      if (!in_ && id > 0 && id < FLD_N && fld_has(pl, id)) g_fld_t[id] = now; }
     if (I32(sb, 0x58) >= mp0 && g_castfix && I32(pl, 0x188) > 0 && !(I32(pl, 0xb0) >= 0xc && I32(pl, 0xb0) <= 0x10)) {
         /* 被動作鎖擋下(受創 / 普攻收招中;不是上一招還在放)→ 解開動作鎖再放一次。
          * Kirin 2026-11-26:被一群怪圍著打時主角幾乎一直在受創 / 出手的動作鎖裡,原作每次都拒絕放招 → 看起來像技能卡住 */
@@ -1442,12 +1463,13 @@ static void draw_overlay(HDC dc) {
             TextOutW(dc, 120, 60, buf, n);
         }
         if (g_surv && g_cd_on) {            /* 技能格:名字 + CD 剩幾秒 */
-            int i, x = 4, yy_ = 48; wchar_t nm[32]; DWORD tn = g_menu ? 0 : GetTickCount();
+            int i, x = 4, yy_ = 48; wchar_t nm[32]; DWORD tn = g_menu ? 0 : GetTickCount(); unsigned char *lp_ = lead_obj();
             for (i = 0; i < g_slots && i < SLOT_MAX; i++) {
-                int left = (i < g_slot_n && tn && CD_TIMED) ? (int)(g_slot_ready[i] - tn) : 0; SIZE sz;
-                if (i < g_slot_n) { def_name(game_movedef, g_slot_id[i], nm, 32); { int lv_ = rank_of(g_slot_id[i]); if (lv_ > 1) { wchar_t t_[8]; _snwprintf(t_, 8, L" Lv%d", lv_); t_[7] = 0; wcsncat(nm, t_, 31 - wcslen(nm)); } } { wchar_t kc_ = (wchar_t)(L'1' + i); if (left > 0) n = _snwprintf(buf, 160, L"[%c %s %.1f]", kc_, nm, left / 1000.0); else n = _snwprintf(buf, 160, (g_manual && i == g_sel_slot) ? L"▶[%c %s]" : L"[%c %s]", kc_, nm); } }
+                int left = (i < g_slot_n && tn && CD_TIMED) ? (int)(g_slot_ready[i] - tn) : 0, on_ = 0; SIZE sz;
+                if (i < g_slot_n && left <= 0 && lp_) __try { on_ = fld_has(lp_, g_slot_id[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { }      /* 上一發還在場上(劍陣類 10–17 秒)→ 原作不給再放,格子顯示「持續中」 */
+                if (i < g_slot_n) { def_name(game_movedef, g_slot_id[i], nm, 32); { int lv_ = rank_of(g_slot_id[i]); if (lv_ > 1) { wchar_t t_[8]; _snwprintf(t_, 8, L" Lv%d", lv_); t_[7] = 0; wcsncat(nm, t_, 31 - wcslen(nm)); } } { wchar_t kc_ = (wchar_t)(L'1' + i); if (left > 0) n = _snwprintf(buf, 160, L"[%c %s %.1f]", kc_, nm, left / 1000.0); else if (on_) n = _snwprintf(buf, 160, L"[%c %s 持續中]", kc_, nm); else n = _snwprintf(buf, 160, (g_manual && i == g_sel_slot) ? L"▶[%c %s]" : L"[%c %s]", kc_, nm); } }
                 else n = _snwprintf(buf, 160, L"[%d 空]", i + 1);
-                SetTextColor(dc, i >= g_slot_n ? RGB(140, 140, 140) : left > 0 ? RGB(255, 170, 60) : (g_manual && i == g_sel_slot) ? RGB(255, 255, 120) : RGB(120, 220, 255));
+                SetTextColor(dc, i >= g_slot_n ? RGB(140, 140, 140) : (left > 0 || on_) ? RGB(255, 170, 60) : (g_manual && i == g_sel_slot) ? RGB(255, 255, 120) : RGB(120, 220, 255));
                 GetTextExtentPoint32W(dc, buf, n, &sz); if (x + sz.cx > 636 && x > 4) { x = 4; yy_ += 22; }      /* 技能格多的時候一行放不下(6 格實測最後一格被切掉)→ 換行 */
                 TextOutW(dc, x, yy_, buf, n); x += sz.cx + 6;
             }
@@ -2095,6 +2117,9 @@ static void cmd_tick(void) {
         else if (sscanf(line, "rgfx %i", &a) == 1) { g_fx_cap = a; mlog("fx cap %d", a); }
         else if (sscanf(line, "wasd %i", &a) == 1) { g_wasd = a; mlog("wasd %d", a); }
         else if (sscanf(line, "fsshadow %i", &a) == 1) { g_fs_shadow = a; mlog("fsshadow=%d (locks redirected %d, dc %d, presents %d, fail %d)", a, g_fs_lockn, g_fs_dcn, g_fs_n, g_fs_fail); }
+        else if (sscanf(line, "fieldmax %i %i", &a, &b) == 2) { g_fld_max = a; g_fld_max_long = b; mlog("field max %d / long %d ms", a, b); }
+        else if (sscanf(line, "fieldmax %i", &a) == 1) { g_fld_max = a; mlog("field max %d ms (fixed %d, longest normal %d)", a, g_fld_fix_n, g_fld_long); }
+        else if (!strncmp(line, "field", 5)) { unsigned char *p_ = lead_obj(); int *b_, *e_; if (p_) { b_ = *(int **)(p_ + 0x1d8); e_ = *(int **)(p_ + 0x1dc); for (; b_ && b_ < e_; b_++) mlog("  on field: move %d for %d ms", *b_, *b_ > 0 && *b_ < FLD_N && g_fld_t[*b_] ? (int)(GetTickCount() - g_fld_t[*b_]) : -1); } }
         else if (sscanf(line, "castfix %i", &a) == 1) { g_castfix = a; mlog("castfix=%d (refused %d, lock broken %d)", a, g_refuse_n, g_lockbreak_n); }
         else if (sscanf(line, "bot %i", &a) == 1) { g_bot = a; mlog("bot=%d (attack orders %d, right clicks %d)", a, g_bot_atk, g_bot_rc); }
         else if (sscanf(line, "manual %i", &a) == 1) { g_manual = a; mlog("manual mode=%d", a); }
@@ -2187,6 +2212,9 @@ static void cmd_tick(void) {
             unsigned ad = 0, v = 0; sscanf(line + 5, "%i %i", &ad, &v);
             __try { *(unsigned *)ad = v; mlog("poke %08x = %08x", ad, v); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("poke: fault"); }
         }
+        else if (!strncmp(line, "ehp", 3)) { unsigned char **t = obj_table(), *pl_ = lead_obj(); int i, n_ = 0, sum_ = 0, near_ = 0;      /* 測試:場上敵人總命(看某招有沒有真的打到) */
+            for (i = 1; t && pl_ && i < OBJ_SLOTS; i++) { unsigned char *o = t[i], *sb_; if (o && IS_CHAR(o) && (I32(o, 0x100) & 2) && I32(o, 0xfc) && (sb_ = *(unsigned char **)(o + 0x1a4)) != NULL) { int dx = (I32(o, 0x14) - I32(pl_, 0x14)) >> 16, dy = (I32(o, 0x18) - I32(pl_, 0x18)) >> 16; n_++; sum_ += I32(sb_, 0x50); if (dx * dx + dy * dy < 200 * 200) near_++; } }
+            mlog("ehp: %d enemies (%d within 200px) total hp %d", n_, near_, sum_); }
         else if (!strncmp(line, "who", 3)) { unsigned char **t = obj_table(); int i;
             for (i = 1; t && i < OBJ_SLOTS; i++) { unsigned char *o = t[i];
                 if (o && IS_CHAR(o) && I32(o, 0xfc)) mlog("  who slot %d obj=%p sb=%p type=%d char=%d fac=%x class=%x pos=(%d,%d)", i, o, *(void **)(o + 0x1a4), I32(o, 4), I32(o, 0xfc), I32(o, 0x100), I32(o, 8), I32(o, 0x14) >> 16, I32(o, 0x18) >> 16); } }
