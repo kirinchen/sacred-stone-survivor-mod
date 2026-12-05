@@ -14,6 +14,9 @@ static rg_map_t RG_MAPS[] = {       /* 頭目的角色 / 圖像配對是掃圖�
     {  35, L"冷香湖叉口",   61, 2093 },      /* 邪眼狂牛(迷霧林 255) */
     {  45, L"果報谷內部一", 70, 2014 },      /* 黑白郎君(果報谷廣場 43) */
     { 120, L"魔魁之墓內部", 67, 2109 },      /* 魔魁(神秘基地 46) */
+    /* 第 9、10 張(Tide #317):不要挑「頭目本來就站在圖上」的圖 —— 實測鬼影洞(56)打死圖上的鬼眼鼠,原作劇情對話「妖鼠已死…」跳出來,一局卡死 */
+    {  59, L"竹林叉口",     62, 2096 },      /* 魔獸鬼眼鼠(鬼影洞 56) */
+    {  68, L"大樹林通道",   59, 2083 },      /* 啞劍口不語(魔魁之墓內部 120)。劍上卿(65 / 2110)不能用:命打到 1 就不會再掉(實測停在 1 / 528,過不了關) */
 };
 #define RG_NMAP ((int)(sizeof RG_MAPS / sizeof RG_MAPS[0]))
 #define RG_T_ELITE  120000
@@ -479,10 +482,15 @@ static void rg_upg_apply(void) { if (rg_pt_obj()) rg_pt_up(); }
  * 換主角 = 換圖前把 gs+0x14 改成那一格(沒招募過就用原作的招募 0x459b80 配一塊),原作載入地圖時自己照那一格生主角(0x458040)。
  * 離開倖存者時換回原本那張圖,gs+0x14 / gs+0xa4 改回去,模組招募的格子用原作移除隊員的做法(0x406e90 + 0x45dbc0)釋放 → 原作的隊伍不留痕跡。 */
 static int rg_home_stage = -1, rg_home_x, rg_home_y, rg_home_slot, rg_home_a4, rg_home_pslot, rg_recruited;
+/* 換主角(葉小釵等招募來的隊友)時,角色資料還帶著隊友 AI(stat+0x80 = AI 設定 id,stat+0xc = 2);原作 AI 0x446930 只看 stat+0x80 有沒有值,
+ * 照樣替主角自動放招 → 開局 0.15 秒就放出活殺留聲、主角被帶到別處、「lead lost」(Tide #319,8 次開局 7 次)。素還真本來就是 0。
+ * → 當主角的這段期間清 0,回原圖還原。 */
+static unsigned char *rg_ai_sb; static int rg_ai_saved;
 static void rg_before_goto(void) {      /* map_tick 真的送出換圖請求前呼叫(從標題開始時,這時存檔已經讀進來了) */
     unsigned char *gs = GAME_GS, *pl, *st; int k;
     if (!gs || (rg_state != RG_GOTO && rg_state != RG_HOME)) return;
     __try {
+        if (rg_state == RG_HOME && rg_ai_sb) { if (*(unsigned char **)(gs + 0x44 + 4 * I32(gs, 0x14)) == rg_ai_sb) I32(rg_ai_sb, 0x80) = rg_ai_saved; mlog("lead ai: restored %d", rg_ai_saved); rg_ai_sb = NULL; }
         if (rg_state == RG_HOME) { I32(gs, 0x14) = rg_home_slot; I32(gs, 0x18) = rg_home_pslot; gs[0xa4] = (unsigned char)rg_home_a4; mlog("home: lead slot -> %d, partner summoned -> %d", rg_home_slot, rg_home_a4); return; }
         pl = *(unsigned char **)(gs + 8); st = *(unsigned char **)(gs + 0x10);
         if (rg_home_stage < 0 && pl && st) {
@@ -493,6 +501,8 @@ static void rg_before_goto(void) {      /* map_tick 真的送出換圖請求前�
         k = M.lead - 1; if (k < 0 || k > 7) k = 0;
         if (!*(void **)(gs + 0x44 + 4 * k)) { ((void (__fastcall *)(void *, int, int))0x459b80)(gs, 0, k); if (*(void **)(gs + 0x44 + 4 * k)) rg_recruited |= 1 << k; mlog("lead: recruited slot %d -> %p", k, *(void **)(gs + 0x44 + 4 * k)); }
         if (*(void **)(gs + 0x44 + 4 * k)) I32(gs, 0x14) = k; else mlog("lead: slot %d has no stat block, staying with slot %d", k, I32(gs, 0x14));
+        { unsigned char *sb_ = *(unsigned char **)(gs + 0x44 + 4 * I32(gs, 0x14));
+          if (sb_ && I32(sb_, 0x80) && !rg_ai_sb) { rg_ai_sb = sb_; rg_ai_saved = I32(sb_, 0x80); I32(sb_, 0x80) = 0; mlog("lead ai: off (was %d)", rg_ai_saved); } }
         gs[0xa4] = 0;      /* 這局不帶存檔的夥伴(夥伴由 3 選 1 加入)。🔴 不能把 gs+0x18(選定的夥伴)改成 -1:換圖時原作 HUD 拿它查頭像,實測當掉 → HUD 右邊那格由模組蓋掉重畫 */
     } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("rg_before_goto: fault %08x", GetExceptionCode()); }
 }
@@ -833,7 +843,7 @@ static void rg_draw_hub(HDC dc) {
         for (i = 0; i < RG_NMAP; i++) {
             int open = i <= M.cleared; if (RG_MAPS[i].boss_type) chr_name(RG_MAPS[i].boss_chr, nm, 48); else wcscpy(nm, L"強化精英");
             _snwprintf(buf, 200, L"%d. %-8s  頭目:%s   %s", i + 1, RG_MAPS[i].name, nm, i < M.cleared ? L"已過關" : open ? L"可挑戰" : L"未解鎖");
-            rg_button(dc, 24, y, 590, 28, buf, A_MAP, i, '1' + i, !open ? 2 : rg_sel_map == i); y += 32;
+            rg_button(dc, 24, y, 590, 26, buf, A_MAP, i, i < 9 ? '1' + i : i == 9 ? '0' : 0, !open ? 2 : rg_sel_map == i); y += 29;      /* 10 張:列高 29,第 10 張按 0(不然壓到下面的開始鈕) */
         }
     } else if (rg_tab == 2) {
         int c = cost_slot();
