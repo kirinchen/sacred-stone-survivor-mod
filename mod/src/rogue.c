@@ -17,6 +17,7 @@ static rg_map_t RG_MAPS[] = {       /* 頭目的角色 / 圖像配對是掃圖�
     /* 第 9、10 張(Tide #317):不要挑「頭目本來就站在圖上」的圖 —— 實測鬼影洞(56)打死圖上的鬼眼鼠,原作劇情對話「妖鼠已死…」跳出來,一局卡死 */
     {  59, L"竹林叉口",     62, 2096 },      /* 魔獸鬼眼鼠(鬼影洞 56) */
     {  68, L"大樹林通道",   59, 2083 },      /* 啞劍口不語(魔魁之墓內部 120)。劍上卿(65 / 2110)不能用:命打到 1 就不會再掉(實測停在 1 / 528,過不了關) */
+    { 138, L"品茗鎮",       51, 2092 },      /* 翻天火蛟(繁星洞 78)。假素還真(68 / 2107)、非善類首腦、西域長老不能用:命到 1 就不死(notes/16)。最大最寬的圖:3200×3360,可走面積是第二名的 1.6 倍(walkmap 量的,notes/16)(Kirin 2026-12-05:「很大很寬敞的地圖」) */
 };
 #define RG_NMAP ((int)(sizeof RG_MAPS / sizeof RG_MAPS[0]))
 #define RG_T_ELITE  120000
@@ -131,15 +132,16 @@ static void chr_name(int chr, wchar_t *out, int n) {
 
 /* 怪的數值正規化:不管原作這隻怪多強,都壓到「第幾張圖 × 這局過了多久」的曲線上(原作自帶的怪也一樣 → 中後期的圖不會秒殺 Lv 1 主角)。
  * kind:0 小怪 / 1 精英(血 ×5)/ 2 頭目。只對每隻做一次(rg_seen 記 slot → obj id)。 */
+static int g_rg_slope = 30;
 static void rg_norm(unsigned char *o, int kind) {
     unsigned char *sb = *(unsigned char **)(o + 0x1a4); DWORD ms = surv_ms();
-    double d = (ms > RG_T_ENRAGE ? RG_T_ENRAGE : ms) / (double)RG_T_BOSS, fh, fa, hp, atk; int m = rg_map, def, lv, ex;
+    double d = (ms > RG_T_ENRAGE ? RG_T_ENRAGE : ms) / (double)RG_T_BOSS, fh, fa, hp, atk, m = rg_map * g_rg_slope / 100.0; int def, lv, ex;      /* 每往後一張變強的幅度 × g_rg_slope%(預設 30):原本 100% 時 Kirin 的存檔第 5 張起 10–20 秒倒;30% → 第 11 張 ≈ 原本的第 4 張(Kirin 2026-12-06 選「幅度調小」)(Tide #317) */
     if (!sb) return;
     fh = I32(sb, 0x54) / 35.0; if (fh < 0.6) fh = 0.6; if (fh > 1.6) fh = 1.6;
     fa = I32(sb, 0x138) / 30.0; if (fa < 0.75) fa = 0.75; if (fa > 1.35) fa = 1.35;
     hp = (12 + 6 * m) * (1 + 4 * d) * fh; atk = (6 + 3 * m) * (1 + 3 * d) * fa + 0.6 * (g_lv > 10 ? 10 : g_lv);      /* 等級那項封頂 10 級:右鍵連發後升級很快(實測 6:50 就 Lv 21),不封頂會把怪養到主角 50 秒內倒下 */ ;      /* 第 1 張圖:命 12 → 60、攻 6 → 24(8:00);每往後一張 +6 / +3。再加 主角等級 × 0.6:不然防禦一路疊上去,怪每下只打 1 */
-    def = 2 + 2 * m + (int)(10 * d); if (I32(sb, 0x13c) < def) def = I32(sb, 0x13c);
-    lv = 1 + 2 * m + (int)(8 * d); if (I32(sb, 0x40) < lv) lv = I32(sb, 0x40);
+    def = (int)(2 + 2 * m) + (int)(10 * d); if (I32(sb, 0x13c) < def) def = I32(sb, 0x13c);
+    lv = (int)(1 + 2 * m) + (int)(8 * d); if (I32(sb, 0x40) < lv) lv = I32(sb, 0x40);
     ex = 0;      /* 原作經驗給 0:原作升級會把命上限重算回表上的值(墊高的命就沒了,實測 6 秒被判倒下),等級也不該留 → 這局的成長只靠模組的 3 選 1 */
     if (kind == 0) atk *= g_mob_atkx / 100.0;
     if (kind == 1) { hp *= g_elite_hpx; atk *= 1.3; }
@@ -359,8 +361,45 @@ static void rg_spawn_potion(unsigned char *pl) {
         if (o) { ((void (__fastcall *)(void *, int, int))0x44a360)(o, 0, 2); rg_pot_spawned++; }
     } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("potion spawn: fault %08x", GetExceptionCode()); }
 }
+/* ---- 經驗寶石(Tide #317,notes/17):怪死在原地掉一顆,走進吸取範圍才拿到經驗(原本是殺一隻直接 +1)----------
+ * 寶石 = 原作的物品物件(圖示用 g_gem_item 那個物品,跟元神丹一樣生在地上);模組自己記哪些物件是寶石、值多少。
+ * 怪死在哪:每 100 ms 記一次每隻敵人的座標;上次還活著、這次死了(命 ≤ 0 / 倒下旗標)或不見了 → 在最後的座標掉。模組不會刪敵人,不見了就是死了。
+ * 場上最多 RG_GEM_MAX 顆,再多就把經驗加到最舊的那顆(合併)。頭目不掉(打倒就結算了)。 */
+#define RG_GEM_MAX 40
+static int g_gem_on = 1, g_gem_item = 13, g_gem_big = 14, g_gem_r = 80,      /* 圖示:試鍊石 / 大試鍊石(精英,值 5)*/
+    rg_gem_xp, rg_gem_n, rg_gem_merge, rg_gem_drop_n, rg_gem_pick_n, rg_gem_lv;
+static struct { int id, val; } rg_gem[RG_GEM_MAX];
+static struct { int id, x, y, alive; } rg_trk[OBJ_SLOTS];
+static int rg_gem_radius(void) { return g_gem_r * (100 + 30 * rg_gem_lv) / 100; }      /* 3 選 1「吸取範圍 +30%」每次 +30%(加法) */
+static void rg_gem_reset(void) { rg_gem_xp = rg_gem_n = rg_gem_merge = rg_gem_drop_n = rg_gem_pick_n = rg_gem_lv = 0; memset(rg_trk, 0, sizeof rg_trk); }
+static int rg_gem_find(int id) { int i; for (i = 0; i < rg_gem_n; i++) if (rg_gem[i].id == id) return i; return -1; }
+static void rg_gem_drop(unsigned char *pl, int x, int y, int val) {
+    unsigned char *d; int *o, it = val >= 5 && g_gem_big ? g_gem_big : g_gem_item;
+    if (rg_gem_n >= RG_GEM_MAX) { rg_gem[rg_gem_merge++ % rg_gem_n].val += val; return; }      /* 合併 */
+    if (!(d = game_itemdef(it))) return;
+    __try {
+        ((int (__fastcall *)(void *, int, int *, int *, int, int, int))0x454bb0)(*(void **)(pl + 0xac), 0, &x, &y, 1, I32(pl, 0x194), 6);
+        o = game_create(*GAME_OBJMGR, 0, I32(pl, 0xac), 0, x << 16, y << 16, I32(pl, 0x1c), I32(d, 0x20), 0);
+        if (o) { ((void (__fastcall *)(void *, int, int))0x44a360)(o, 0, it); rg_gem[rg_gem_n].id = I32(o, 0xc); rg_gem[rg_gem_n].val = val; rg_gem_n++; rg_gem_drop_n++; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("gem drop: fault %08x", GetExceptionCode()); g_gem_on = 0; }
+}
+static void rg_gem_track(unsigned char **t, unsigned char *pl, DWORD now) {
+    static DWORD nx; int i, j;
+    if (!g_gem_on || (int)(now - nx) < 0) return;
+    nx = now + 100;
+    for (i = 1; i < OBJ_SLOTS; i++) { unsigned char *o = t[i]; int id = o ? I32(o, 0xc) : 0, al;
+        if (o && !(IS_CHAR(o) && (I32(o, 0x100) & 2) && I32(o, 0xfc))) o = NULL;      /* 只看敵人 */
+        al = o && enemy_alive(o);
+        if (rg_trk[i].alive && (!o || id != rg_trk[i].id || !al) && rg_trk[i].id != rg_boss_id) {      /* 上次活著 → 這次死了 / 不見了 */
+            int val = 1; for (j = 0; j < 4; j++) if (rg_elite_id[j] && rg_elite_id[j] == rg_trk[i].id) val = 5;
+            rg_gem_drop(pl, rg_trk[i].x, rg_trk[i].y, val);
+        }
+        if (al) { rg_trk[i].id = id; rg_trk[i].x = I32(o, 0x14) >> 16; rg_trk[i].y = I32(o, 0x18) >> 16; rg_trk[i].alive = 1; }
+        else rg_trk[i].alive = 0;
+    }
+}
 static void rg_pickup_tick(unsigned char **t, unsigned char *pl, DWORD now) {
-    static DWORD nx; unsigned char *lsb = *(unsigned char **)(pl + 0x1a4); int i, px, py;
+    static DWORD nx, snd_t; unsigned char *lsb = *(unsigned char **)(pl + 0x1a4); int i, px, py, k_;
     if (!lsb || (int)(now - nx) < 0) return;
     nx = now + 120; px = I32(pl, 0x14) >> 16; py = I32(pl, 0x18) >> 16;
     if (rg_mp_stock > 0 && I32(lsb, 0x58) < I32(lsb, 0x5c) * 35 / 100) { rg_mp_stock--; rg_drink(lsb, 0); }      /* 內力滿的時候撿到的先存著,掉到 35% 以下自動喝 */
@@ -368,7 +407,14 @@ static void rg_pickup_tick(unsigned char **t, unsigned char *pl, DWORD now) {
         for (i = 1; i < OBJ_SLOTS; i++) { unsigned char *o = t[i], *sb, *d; int dx, dy, kind, id = 0, amt;
             if (!o || *(unsigned *)o != 0x4ab0d8 || !(I32(o, 0x100) & 4) || !(sb = *(unsigned char **)(o + 0x1a4))) continue;
             dx = (I32(o, 0x14) >> 16) - px; dy = (I32(o, 0x18) >> 16) - py;
-            if (dx * dx + dy * dy * 2 > g_pick_r * g_pick_r) continue;
+            if (g_gem_on && (k_ = rg_gem_find(I32(o, 0xc))) >= 0) {      /* 經驗寶石:吸取範圍內就拿 */
+                if (dx * dx + dy * dy * 2 > rg_gem_radius() * rg_gem_radius()) continue;
+                rg_gem_xp += rg_gem[k_].val; rg_gem_pick_n++; rg_gem[k_] = rg_gem[--rg_gem_n];
+                if ((int)(now - snd_t) >= 0) { snd_t = now + 150; rg_sound("exs_take01.wav"); }      /* 一次吸很多顆時音效不要疊 */
+                ((void (__fastcall *)(void *, int, int))0x44ec10)(*GAME_OBJMGR, 0, I32(o, 0xc));
+                continue;
+            }
+            if (dx * dx + dy * dy * 2 > (g_pick_r > rg_gem_radius() ? g_pick_r * g_pick_r : rg_gem_radius() * rg_gem_radius())) continue;      /* 吸取範圍升級也算在一般掉落物上 */
             kind = I32(sb, 0xc);
             if (kind == 0x20) { amt = I32(sb, 0x98); amt = 1 + amt / 200; if (amt > 5) amt = 5; rg_bonus += amt; rg_pick_money += amt; }      /* 原作的錢袋:折成這局的錢 1–5 */
             else if (kind == 0x10) {
@@ -565,7 +611,7 @@ static void rg_setup(void) {
     }
     g_slots = M.slots; g_leash = 30000;      /* 不設牽繩(換圖已經擋掉);30000² 還在 int 範圍內 */
     memset(rg_seen, 0, sizeof rg_seen); memset(rg_tpl_ranged, 0, sizeof rg_tpl_ranged); rg_ranged_alive = 0; memset(rg_elite_id, 0, sizeof rg_elite_id);
-    rg_elite_n = rg_boss_id = rg_boss_on = rg_boss_try = rg_enraged = rg_bonus = rg_tier_i = 0; rg_block_n = 0;
+    rg_elite_n = rg_boss_id = rg_boss_on = rg_boss_try = rg_enraged = rg_bonus = rg_tier_i = 0; rg_block_n = 0; rg_gem_reset();
 }
 static void rg_finish(int win, const char *why) {
     DWORD ms; int i;
@@ -602,6 +648,7 @@ static void rg_finish(int win, const char *why) {
     { unsigned char *app = GAME_APP; if (app && rg_in_stage() && !app[0x12]) v1_pause(1); }      /* 立刻停住:主角倒下時不讓原作跑到「進度讀取」選單 */
     mlog("ROGUE pickups: %d objects auto-picked (money +%d), potions spawned %d, drunk %d (+%d mp), left in stock %d", rg_pick_n, rg_pick_money, rg_pot_spawned, rg_mp_n, rg_mp_sum, rg_mp_stock);
     mlog("ROGUE end: %s (%s) map=%d time=%us kills=%d money=+%d clear=+%d total=%d cleared=%d blocked_exits=%d", win ? "WIN" : "LOSE", why, rg_map, ms / 1000, rg_res.kills, rg_res.money, rg_res.clear, M.money, M.cleared, rg_block_n);
+    mlog("ROGUE gems: dropped %d picked %d xp %d left %d radius %d (lv %d)", rg_gem_drop_n, rg_gem_pick_n, rg_gem_xp, rg_gem_n, rg_gem_radius(), rg_gem_lv);
 }
 static void rg_spawn_special(unsigned char *pl, int kind) {
     int type = 0, chr = 0, j, k;
@@ -644,7 +691,7 @@ static void rg_fx_tick(unsigned char **t, DWORD now) {
         for (i = 1; i < OBJ_SLOTS; i++) { unsigned char *o = t[i]; if (!o) continue;
             if (I32(o, 0) == 0x4ab0d8) d++;
             else if (I32(o, 0) == 0x4ab608 && (I32(o, 4) == 6015 || I32(o, 4) == 1051)) { n++; if (g_fx_cap && n > g_fx_cap && k < 96) ids[k++] = I32(o, 0xc); } }
-        rg_fx_alive = n; rg_drop_alive = d; if (n > rg_fx_max) rg_fx_max = n;
+        rg_fx_alive = n; rg_drop_alive = d - rg_gem_n; if (n > rg_fx_max) rg_fx_max = n;
         for (i = 0; i < k; i++) { ((void (__fastcall *)(void *, int, int))0x44ec10)(*GAME_OBJMGR, 0, ids[i]); rg_fx_culled++; }
     } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("fx cull: fault %08x", GetExceptionCode()); g_fx_cap = 0; }
 }
@@ -654,6 +701,7 @@ static void rg_play_tick(unsigned char **t, unsigned char *pl, DWORD now) {
     static DWORD scan_next;
     __try {
         if ((int)(now - scan_next) >= 0) { scan_next = now + 300; rg_norm_scan(t); }
+        rg_gem_track(t, pl, now);
         rg_pickup_tick(t, pl, now);
         if (1) { unsigned char *gs_ = GAME_GS, *a_ = gs_ ? *(unsigned char **)(gs_ + 8) : NULL, *b_ = gs_ ? *(unsigned char **)(gs_ + 0xc) : NULL, *c_ = rg_pt_obj();
             rg_unfreeze = 0; if (a_) I32(a_, 0x7c) &= ~0x40000000; if (b_) I32(b_, 0x7c) &= ~0x40000000; if (c_) I32(c_, 0x7c) &= ~0x40000000; I32(pl, 0x7c) &= ~0x40000000; }
@@ -843,7 +891,7 @@ static void rg_draw_hub(HDC dc) {
         for (i = 0; i < RG_NMAP; i++) {
             int open = i <= M.cleared; if (RG_MAPS[i].boss_type) chr_name(RG_MAPS[i].boss_chr, nm, 48); else wcscpy(nm, L"強化精英");
             _snwprintf(buf, 200, L"%d. %-8s  頭目:%s   %s", i + 1, RG_MAPS[i].name, nm, i < M.cleared ? L"已過關" : open ? L"可挑戰" : L"未解鎖");
-            rg_button(dc, 24, y, 590, 26, buf, A_MAP, i, i < 9 ? '1' + i : i == 9 ? '0' : 0, !open ? 2 : rg_sel_map == i); y += 29;      /* 10 張:列高 29,第 10 張按 0(不然壓到下面的開始鈕) */
+            rg_button(dc, 24, y, 590, 24, buf, A_MAP, i, i < 9 ? '1' + i : i == 9 ? '0' : 0, !open ? 2 : rg_sel_map == i); y += 26;      /* 11 張:列高 26,第 10 張按 0、第 11 張沒有快捷鍵(用 ↑↓ 或點)(不然壓到下面的開始鈕) */
         }
     } else if (rg_tab == 2) {
         int c = cost_slot();

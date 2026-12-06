@@ -282,6 +282,7 @@ static void do_spawn(int n) {
  * 在「目前這張戰鬥地圖」上割草:波次定時在玩家外圍一圈生怪,越後面越多、越快;
  * 統計存活時間 / 擊殺;主角命歸零或換地圖就結算。怪物種類 = 開始時場上看到的敵人(沒有就用蝙蝠)。 */
 static int g_rg, rg_spawn_kind, g_tscale = 1, g_toff;       /* Roguelite(rogue.c):g_rg = 一局進行中 */
+static int g_rg_clear_native = 1, g_rg_slope;      /* Roguelite 開局刪掉圖上原本的怪(測試指令 rgnative 1 = 留著)*/
 static unsigned char *g_last_spawn;
 static DWORD surv_ms(void);
 static void rg_norm(unsigned char *o, int kind);
@@ -493,6 +494,12 @@ static void surv_start(void) {
             if (d_ && (I32(d_, 0) & 8)) { mlog("surv: skip boss template char %d", I32(o, 0xfc)); continue; }      /* 圖上原本的頭目不拿來生小怪 / 精英:打死會跑原作劇情(實測鬼影洞精英生成鬼眼鼠,打死跳「妖鼠已死」對話,一局卡死)(Tide #317) */
             surv_add_tpl(I32(o, 4), I32(o, 0xfc)); }
     }
+    if (g_rg && g_rg_clear_native) {      /* 圖上原本的怪開局全刪(樣板已收好):不然第 4 張起 9–112 隻開局一起衝上來,10–40 秒就倒(腳本實打;Kirin 2026-12-05 選 A)(Tide #317) */
+        int ids[OBJ_SLOTS], k = 0, j;
+        for (i = 1; i < OBJ_SLOTS; i++) { unsigned char *o = t[i]; if (o && o != pl && IS_CHAR(o) && (I32(o, 0x100) & 2) && I32(o, 0xfc)) ids[k++] = I32(o, 0xc); }
+        __try { for (j = 0; j < k; j++) ((void (__fastcall *)(void *, int, int))0x44ec10)(*GAME_OBJMGR, 0, ids[j]); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("surv: clear native fault %08x", GetExceptionCode()); }
+        mlog("surv: cleared %d native enemies", k);
+    }
     surv_add_tpl(2077, 13);                         /* 黃刀手:蝙蝠幾乎不打人,一定要混一種會打的 */
     g_surv_ntpl0 = g_surv_ntpl;
     count_objs();
@@ -637,8 +644,9 @@ static void surv_tick(void) {
 /* ---- 倖存者 v1:經驗 / 升級選單 / 自動放招 ------------------------------------------------
  * 經驗 = 擊殺數(模組自己算,不用原作的經驗);升級時整個遊戲停住(在 PeekMessage 掛勾裡自己轉訊息迴圈),
  * overlay 列 3 個選項,數字鍵 1–3 選。選項直接改原作的數值區塊(obj+0x1a4)。 */
-#define UPG_N 13
-enum { UPG_ATK, UPG_HP, UPG_HEAL, UPG_SPEED, UPG_SKILL, UPG_CAST, UPG_ALLY, UPG_WEAPON, UPG_ARMOR, UPG_POWER, UPG_PARTNER, UPG_RANK, UPG_EVOLVE };
+#define UPG_N 14
+enum { UPG_ATK, UPG_HP, UPG_HEAL, UPG_SPEED, UPG_SKILL, UPG_CAST, UPG_ALLY, UPG_WEAPON, UPG_ARMOR, UPG_POWER, UPG_PARTNER, UPG_RANK, UPG_EVOLVE, UPG_MAGNET };
+static int g_gem_on, rg_gem_xp, rg_gem_lv; static int rg_gem_radius(void);      /* 經驗寶石在 rogue.c(Tide #317)*/
 static int g_lv = 1, g_xp, g_xp_next = 5, g_xp_kills0;
 static int g_upg_lv[UPG_N];
 static int g_menu, g_menu_drawn, g_menu_opt[3], g_menu_pick;     /* g_menu:選單開著(遊戲停住) */
@@ -1166,7 +1174,7 @@ static void auto_tick(unsigned char **t, unsigned char *pl, DWORD now) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { g_auto = 0; mlog("auto: exception %08x, off", GetExceptionCode()); }
 }
 static void v1_tick(unsigned char **t, unsigned char *pl, DWORD now, int kills) {
-    xp_tick(kills);
+    xp_tick(g_rg && g_gem_on ? rg_gem_xp : kills);      /* Roguelite:經驗 = 撿到的寶石(Tide #317);一般倖存者模式還是殺一隻 +1 */
     if (g_menu) return;
     swing_tick(t, pl, now);
     auto_tick(t, pl, now);
@@ -1266,6 +1274,7 @@ static int upg_ok(int id) {
     if (id == UPG_PARTNER) return g_rg && rg_upg_ok();
     if (id == UPG_RANK) return g_rank_pick != 0;
     if (id == UPG_EVOLVE) return g_evo_to != 0;
+    if (id == UPG_MAGNET) return g_rg && g_gem_on && rg_gem_lv < 6;      /* 吸取範圍最多 +180% */
     if (id == UPG_ALLY) return !g_rg;                       /* Roguelite:夥伴只有 1 個,不再召喚刀手 */
     if (id == UPG_WEAPON) return !g_rg && g_weapon_i < g_weapon_n;      /* Roguelite:武器是打到的裝備(跨局保留),不在升級選項裡 */
     if (id == UPG_ATK) return I32(sb, 0x60) < 240;
@@ -1288,6 +1297,7 @@ static void upg_label(int id, wchar_t *out, int n) {
     case UPG_CAST:   _snwprintf(out, n, L"絕招冷卻 -20%%(現在 ×%.2f)", g_cast_ms / 4000.0); break;
     case UPG_ALLY:   _snwprintf(out, n, L"召喚一名刀手助戰"); break;
     case UPG_PARTNER: rg_upg_label(out, n); break;
+    case UPG_MAGNET: _snwprintf(out, n, L"吸取範圍 +30%%(撿經驗、掉落物;現在 %d px)", rg_gem_radius()); break;
     case UPG_SKILL:  def_name(game_movedef, next_learn(sb), nm, 48); _snwprintf(out, n, L"學新絕招:%s(技能格 %d/%d)", nm, g_slot_n, g_slots); break;
     case UPG_RANK:   def_name(game_movedef, g_rank_pick, nm, 48); _snwprintf(out, n, CD_TIMED ? L"升級:%s Lv %d → %d(威力 +35%%、冷卻 -8%%)" : L"升級:%s Lv %d → %d(威力 +35%%)", nm, rank_of(g_rank_pick), rank_of(g_rank_pick) + 1); break;
     case UPG_EVOLVE: { wchar_t n2[48]; def_name(game_movedef, g_evo_from, nm, 48); def_name(game_movedef, g_evo_to, n2, 48); _snwprintf(out, n, L"進化:%s Lv %d → %s(同一格,等級回 Lv 1)", nm, rank_of(g_evo_from), n2); break; }
@@ -1315,6 +1325,7 @@ static void upg_apply(int id) {
         case UPG_SKILL: { int m = next_learn(sb); if (m) { int r_ = game_learn(sb, 0, m); mlog("learn move %d -> %d", m, r_); if (r_ && g_run_learn_n < 16) g_run_learn[g_run_learn_n++] = m; slot_add(m); if (g_power_pct) power_set(m); } break; }
         case UPG_WEAPON: if (g_weapon_i < g_weapon_n) { I32(sb, 0x84) = g_weapon_ids[g_weapon_i++]; recalc_keep(sb); } break;
         case UPG_PARTNER: rg_upg_apply(); break;
+        case UPG_MAGNET: rg_gem_lv++; mlog("magnet: lv %d radius %d", rg_gem_lv, rg_gem_radius()); break;
         case UPG_RANK: if (g_rank_pick && rank_of(g_rank_pick) < 5) { rank_set(g_rank_pick, rank_of(g_rank_pick) + 1); power_set(g_rank_pick); mlog("rank: move %d -> lv %d", g_rank_pick, rank_of(g_rank_pick)); } break;
         case UPG_EVOLVE: evolve_apply(sb, g_evo_from, g_evo_to); break;
         case UPG_ALLY: {
@@ -2180,6 +2191,24 @@ static void cmd_tick(void) {
         else if (sscanf(line, "rgatkx %i", &a) == 1) { g_boss_atkx = a; mlog("boss atk x%d%%", a); }
         else if (sscanf(line, "cdef %i", &a) == 1) { unsigned char *d_ = NULL; char b_[1024]; int k_ = 0, i_; __try { d_ = game_chardef(a); for (i_ = 0; d_ && i_ < 80; i_++) { if (i_ % 8 == 0) { if (k_) mlog("%s", b_); k_ = sprintf(b_, "  cdef %d +%03x:", a, i_ * 4); } k_ += sprintf(b_ + k_, " %08x", I32(d_, i_ * 4)); } if (k_) mlog("%s", b_); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("cdef: fault"); } }
         else if (!strncmp(line, "goto_map ", 9)) goto_map_cmd(line + 9);
+        else if (sscanf(line, "xpgem %i", &a) == 1) { if (a > 0) g_gem_item = a; g_gem_on = a > 0; mlog("xpgem: on=%d item=%d", g_gem_on, g_gem_item); }      /* 測試:經驗寶石用哪個物品的圖示;0 = 關(回到殺一隻 +1) */
+        else if (!strncmp(line, "enemies", 7)) { unsigned char **t_ = obj_table(); int i_, n_ = 0;      /* 列場上敵人:id char 座標 命 攻 防 旗標(查第 8 張怪打不到主角用)*/
+            if (t_) for (i_ = 1; i_ < OBJ_SLOTS && n_ < 40; i_++) { unsigned char *o_ = t_[i_], *sb_; if (!o_ || !IS_CHAR(o_) || !I32(o_, 0xfc)) continue; sb_ = *(unsigned char **)(o_ + 0x1a4);
+                n_++; mlog("enemy id=%d type=%d char=%d pos=(%d,%d) f100=%08x f7c=%08x hp=%d/%d atk=%d def=%d act=%d", I32(o_, 0xc), I32(o_, 4), I32(o_, 0xfc), I32(o_, 0x14) >> 16, I32(o_, 0x18) >> 16, I32(o_, 0x100), I32(o_, 0x7c),
+                     sb_ ? I32(sb_, 0x50) : -1, sb_ ? I32(sb_, 0x54) : -1, sb_ ? I32(sb_, 0x138) : -1, sb_ ? I32(sb_, 0x13c) : -1, I32(o_, 0x184)); } }
+        else if (sscanf(line, "rgslope %i", &a) == 1) { g_rg_slope = a; mlog("map difficulty slope %d%%", a); }
+        else if (sscanf(line, "rgnative %i", &a) == 1) { g_rg_clear_native = !a; mlog("native enemies at start: %s", a ? "keep" : "clear"); }
+        else if (sscanf(line, "gemr %i", &a) == 1) { g_gem_r = a; mlog("gem radius base %d", a); }
+        else if (sscanf(line, "walkmap %i", &a) == 1 && a >= 16) {      /* 測試:每 a px 取一點,問原作「最近可走格」0x454bb0(半徑 a/4;半徑 0 一律回失敗)挪不超過 a/4 就算可走 → 可走比例 + 文字圖(# 可走 . 不可走)(Tide #317 挑寬敞的圖) */
+            unsigned char **t_ = obj_table(), *pl_ = t_ ? find_player(t_) : NULL, *st_ = GAME_GS ? *(unsigned char **)(GAME_GS + 0x10) : NULL; int w_, h_, x_, y_, ok_n = 0, all_n = 0; char row_[260];
+            if (pl_ && st_) { w_ = I32(st_, 0x790); h_ = I32(st_, 0x794);
+                for (y_ = a / 2; y_ < h_; y_ += a) { int k_ = 0;
+                    for (x_ = a / 2; x_ < w_ && k_ < 250; x_ += a) { int sx_ = x_, sy_ = y_, r_ = 0;
+                        __try { r_ = ((int (__fastcall *)(void *, int, int *, int *, int, int, int))0x454bb0)(*(void **)(pl_ + 0xac), 0, &sx_, &sy_, (~I32(pl_, 0x100) >> 28) & 1, I32(pl_, 0x194), a / 4) & 0xff; } __except (EXCEPTION_EXECUTE_HANDLER) { r_ = 0; }
+                        { int d_ = abs(sx_ - x_) + abs(sy_ - y_); row_[k_++] = !r_ ? 'x' : d_ <= 16 ? '#' : d_ <= 32 ? '+' : d_ <= 64 ? 'o' : '.'; r_ = r_ && d_ <= 32; } ok_n += r_; all_n++; }
+                    row_[k_] = 0; mlog("  walk %s", row_); }
+                mlog("walkmap: stage %d %dx%d step %d walkable %d / %d = %d%%", I32(st_, 0x788), w_, h_, a, ok_n, all_n, all_n ? 100 * ok_n / all_n : 0); }
+        }
         else if (!strncmp(line, "maps", 4)) { a = 0; b = 999; sscanf(line + 4, "%i %i", &a, &b); do_maps(a, b); }
         else if (!strncmp(line, "where", 5)) map_report("where");
         else if (sscanf(line, "survatk %i", &a) == 1) { g_atk_mode = a; mlog("atk mode=%d (0 original stand / 1 walk+mod hit / 2 original swing+slide)", a); }
