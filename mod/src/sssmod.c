@@ -1367,6 +1367,41 @@ static LPARAM mouse_lp640(HWND h, LPARAM l) {
     x = (short)LOWORD(l) * 640 / rc.right; y = (short)HIWORD(l) * 480 / rc.bottom;
     return MAKELPARAM(x, y);
 }
+/* 開發者密技(Tide #332):game/sss_config.txt 有一行 cheat=1 才開,預設關。
+ * Ctrl+Shift+F1 / F2 = 原作 Script/system.so 的 systemHack0 / 1(原作要本機 IP = 開發者 IP 才按得出來,0x428900;這裡直接用名字叫 0x47a540)。
+ * systemHack2 / 3(內建 132 開 / 關)不給玩家(Kirin 2026-12-15):是劇情的「另一版地圖」開關,亂按可能卡劇情;要測用 scall。
+ *   0 = 錢 +6666、道具 1–14 各 999;1 = 全武器 / 防具 / 飾品;2 / 3 = 內建 132(1) / 132(0) = 切換「另一版地圖」旗標 gs+0x2c(不是無敵,notes/15)。
+ * 開著時把 0x404910(「這局算作弊嗎」)改成永遠回 1:原作所有送 Steam 成就 / 統計的函式(0x4038e0…0x404620)先問它,回 1 就不送 →
+ * 開了密技的這次遊戲不會跳成就、不會更新統計。關掉(拿掉那行)重開遊戲才恢復。 */
+static int g_cheat;
+static int __cdecl safe_cdecl(void *fn, int a, int b, int c, int d);
+static unsigned char *find_player(unsigned char **t);
+static void cheat_init(void) {
+    char path[MAX_PATH], line[128]; FILE *f; DWORD old; unsigned char *p = (unsigned char *)0x404910;
+    static const unsigned char orig[3] = { 0xa0, 0x00, 0x30 }, ret1[3] = { 0xb0, 0x01, 0xc3 };      /* mov al,[0x4c3000] → mov al,1; ret */
+    _snprintf(path, MAX_PATH, "%s\\sss_config.txt", g_dir);
+    if (!(f = fopen(path, "r"))) return;
+    while (fgets(line, sizeof line, f)) { char *s = line; while (*s == ' ' || *s == '\t') s++; if (!_strnicmp(s, "cheat", 5)) { s += 5; while (*s == ' ' || *s == '\t') s++; if (*s == '=' && atoi(s + 1) == 1) g_cheat = 1; } }
+    fclose(f);
+    if (!g_cheat) return;
+    __try {
+        if (memcmp(p, orig, 3) || !VirtualProtect(p, 3, PAGE_EXECUTE_READWRITE, &old)) { g_cheat = 0; mlog("cheat: unexpected bytes at 404910 — NOT enabled"); return; }
+        memcpy(p, ret1, 3); VirtualProtect(p, 3, old, &old); FlushInstructionCache(GetCurrentProcess(), p, 3);
+        mlog("cheat: ON (Ctrl+Shift+F1/F2 = systemHack0/1; Steam achievements/stats off for this session)");
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_cheat = 0; mlog("cheat: patch fault"); }
+}
+static int cheat_key(UINT m, WPARAM w, LPARAM l) {
+    static const char *names[2] = { "systemHack0", "systemHack1" };
+    unsigned char **t, *pl; int k, r = -1;
+    if (!g_cheat || (m != WM_KEYDOWN && m != WM_KEYUP) || w < VK_F1 || w > VK_F2) return 0;
+    if (!(GetKeyState(VK_CONTROL) & 0x8000) || !(GetKeyState(VK_SHIFT) & 0x8000)) return 0;
+    if (m == WM_KEYUP || (l & 0x40000000)) return 1;                       /* 放開 / 按住連發:吃掉不叫 */
+    k = (int)(w - VK_F1); t = obj_table(); pl = lead_obj(); if (!pl && t) pl = find_player(t);
+    if (!pl) { mlog("cheat %s: not in a map, ignored", names[k]); return 1; }
+    __try { r = safe_cdecl((void *)0x47a540, 0, (int)names[k], 0, 0); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("cheat %s: fault", names[k]); return 1; }
+    mlog("cheat %s -> %d", names[k], r);
+    return 1;
+}
 static LRESULT CALLBACK my_wndproc(HWND h, UINT m, WPARAM w, LPARAM l_orig) {
     static int logged;
     LPARAM l = (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST && m != WM_MOUSEWHEEL) ? mouse_lp640(h, l_orig) : l_orig;
@@ -1374,6 +1409,7 @@ static LRESULT CALLBACK my_wndproc(HWND h, UINT m, WPARAM w, LPARAM l_orig) {
     if (g_ng_busy && ((m >= WM_KEYFIRST && m <= WM_KEYLAST) || (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST))) return 0;      /* 自動開新遊戲中:玩家的鍵盤滑鼠先不給原作(模組自己的點擊直接叫原作的 WndProc,不經過這裡) */
     if (m == WM_KEYDOWN && w == VK_F9) { if (!(l & 0x40000000)) rg_f9(); return 0; }   /* F9 不給遊戲:倖存者選單 / 放棄這一局 */
     if (m == WM_KEYUP && w == VK_F9) return 0;
+    if (cheat_key(m, w, l)) return 0;
     if (rg_input(m, w, l)) return 0;
     if (m == WM_KILLFOCUS) g_wasd = 0;
     if (g_surv && !g_manual && (m == WM_KEYDOWN || m == WM_KEYUP) && (w == 'W' || w == 'A' || w == 'S' || w == 'D')) {      /* WASD 走路:不給原作 */
@@ -2265,6 +2301,14 @@ static void cmd_tick(void) {
             unsigned m = 0, w = 0, l = 0; sscanf(line + 5, "%i %i %i", &m, &w, &l); PostMessageA(g_hwnd, m, w, l); mlog("post %x %x %x", m, w, l);
         }
         else if (!strncmp(line, "chars", 5)) do_chars();
+        else if (!strncmp(line, "money", 5)) {           /* 測試:主角的錢(stat+0x98)、背包筆數(stat+0xb0..+0xb4,每筆 {id, 數量})、前 16 筆;驗密技用 */
+            unsigned char **t_ = obj_table(), *p_ = lead_obj(), *sb_; if (!p_ && t_) p_ = find_player(t_);
+            if (p_ && (sb_ = *(unsigned char **)(p_ + 0x1a4)) != NULL) __try {
+                int *b_ = *(int **)(sb_ + 0xb0), *e_ = *(int **)(sb_ + 0xb4), n_ = b_ && e_ > b_ ? (int)(e_ - b_) / 2 : 0, i_; char buf_[512]; int k_ = 0;
+                for (i_ = 0; i_ < n_ && i_ < 16; i_++) k_ += sprintf(buf_ + k_, " %d:%d", b_[i_ * 2], b_[i_ * 2 + 1]);
+                buf_[k_] = 0; mlog("money=%d bag=%d%s", I32(sb_, 0x98), n_, buf_);
+            } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("money: fault"); }
+            else mlog("money: no player"); }
         else if (sscanf(line, "god %i", &a) == 1) { g_god = a; mlog("god=%d", a); }
         else if (sscanf(line, "bench %i", &a) == 1) { g_bench_left = a; g_bench_n = 0; g_bench_sum = 0; g_bench_min = 9999; g_bench_maxms = 0; mlog("bench %d s start", a); }
         else if (!strncmp(line, "hp", 2)) { unsigned char **t = obj_table(); int i;
@@ -2425,6 +2469,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD why, LPVOID r) {
                 g_orig_ddc = (ddc_t)patch_ptr(dc, (void *)my_ddcreate);
                 mlog("IAT hooks installed (RegisterClassA, PeekMessageA, DirectDrawCreate)");
                 view_patch();
+                cheat_init();
             } else {
                 mlog("IAT mismatch: rc=%p pk=%p — wrong WUJIN version? hooks NOT installed", *rc, *pk);
             }
