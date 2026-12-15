@@ -162,6 +162,14 @@ static unsigned char **obj_table(void) {
 }
 
 static int g_nobj, g_nenemy;
+static DWORD g_clone_until; static int g_clone_n;
+static void clone_tick(unsigned char **t, unsigned char *pl, DWORD now) {      /* 主角放 69 一魔五化 / 75 一魔十化 → 分身(char 79)原作生成在敵方陣營(會圍毆主角、算進敵人數 → 消失時變成假擊殺)。放招後 6 秒內出現的分身改成主角的陣營(Tide #332) */
+    int i;
+    if (!t || !pl || !g_clone_until || (int)(now - g_clone_until) >= 0) return;
+    __try { for (i = 1; i < OBJ_SLOTS; i++) { unsigned char *o = t[i];
+        if (o && IS_CHAR(o) && I32(o, 0xfc) == 79 && (I32(o, 0x100) & 7) != (I32(pl, 0x100) & 7)) { I32(o, 0x100) = (I32(o, 0x100) & ~7) | (I32(pl, 0x100) & 7); if (g_clone_n++ < 40) mlog("clone: char 79 obj %d -> lead side", I32(o, 0xc)); } }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_clone_until = 0; mlog("clone: fault"); }
+}
 static void count_objs(void) {
     unsigned char **t = obj_table(); int i, n = 0, e = 0;
     if (t) for (i = 1; i < OBJ_SLOTS; i++) {
@@ -616,6 +624,7 @@ static void surv_tick(void) {
     }
     if (sb && I32(sb, 0x54) > 0 && I32(sb, 0x50) <= g_hpbuf) { if (g_rg) rg_finish(0, "dead"); else surv_end("dead"); return; }
     chase_tick(t, pl, now);
+    clone_tick(t, pl, now);
     count_objs();
     k = g_surv_base_enemy + g_surv_spawned - g_nenemy;
     if (k > g_surv_kills) g_surv_kills = k;
@@ -946,6 +955,7 @@ static void __fastcall my_cast(void *obj, int edx_, int idx, int tid, int wx, in
             if (g_manual) mlog("PLAYER lock break did not help: move=%d idx=%d field=%d mpok=%d b0=%d b4=%d active=[%s]", id, idx, f_, m_, I32(pl, 0xb0), I32(pl, 0xb4), fl_);
             I32(pl, 0x188) = lk_; }      /* 還是沒放出來(別的原因)→ 動作鎖放回去 */
     }
+    if (I32(sb, 0x58) < mp0 && (id == 69 || id == 75)) g_clone_until = now + 6000;      /* 一魔五化 / 一魔十化:叫出來的分身(char 79)原作是敵方陣營 → 接下來 6 秒內出現的改成主角這邊(clone_tick) */
     if (I32(sb, 0x58) < mp0) { g_slot_ready[s] = now + move_cd_ms(id); if (g_manual) { g_cast_n++; mlog("PLAYER cast move=%d mp %d->%d cd=%dms (from %p, target %d at %d,%d)", id, mp0, I32(sb, 0x58), move_cd_ms(id), _ReturnAddress(), tid, wx, wy); } }
     else if (g_manual) {      /* 原作沒放出來:照 0x446fc0 的檢查順序記原因(lock = 動作鎖 +0x188;b0 4–16 是出手中 → 原作排隊收招後放;hit = 受創 b4 0x13;field = 同一招還在場上 +0x1d8;mp = 內力不夠) */
         int b0_ = I32(pl, 0xb0), b4_ = I32(pl, 0xb4), lk_ = I32(pl, 0x188), fld_ = 0, mpok_ = 1; const char *why_;
@@ -1204,21 +1214,21 @@ static int next_learn(unsigned char *sb) { int i; if (g_learn_pick && !knows_mov
 static int tree_of(int id);
 static int tree_in_slots(int id) { int i, g = tree_of(id); if (g < 0) return 0; for (i = 0; i < g_slot_n; i++) if (tree_of(g_slot_id[i]) == g) return 1; return 0; }
 static void learn_roll(unsigned char *sb) { int i, c[8], n = 0; for (i = 0; i < g_learn_n; i++) if (!knows_move(sb, g_learn_ids[i]) && !tree_in_slots(g_learn_ids[i])) c[n++] = g_learn_ids[i]; g_learn_pick = n ? c[rand() % n] : 0; }
-/* 技能樹:notes/04 的分組,每組照威力由低到高排(頭目專用那組不放)。同組的低階招練到 Lv 3 → 3 選 1 保證出現「進化」(沒有下一階的招可以繼續升到 Lv 5)。 */
+/* 技能樹:notes/04 的分組,每組照威力由低到高排(頭目專用那組原本不放;2026-12-15 依實測強度接到 5 組的末端,Tide #332)。同組的低階招練到 Lv 3 → 3 選 1 保證出現「進化」(沒有下一階的招可以繼續升到 Lv 5)。 */
 static const int SK_TREE[][12] = {      /* 2026-11-25 依實際每秒傷害(威力 ÷ 冷卻)由低到高重排,數值完全一樣的重複階拿掉(82 山嵐劍氣、76 長老鬼風刀、80 紫電閃擊、77 破擊爆威、83 怒咆震天) */
     { 16, 18, 2, 39, 19, 0 },                         /* 龍 */
     { 41, 34, 24, 43, 42, 46, 0 },                    /* 劍氣 */
     { 28, 74, 68, 26, 0 },                            /* 紅塵劍 */
-    { 48, 22, 0 },                                    /* 劍法 */
+    { 48, 22, 67, 0 },                                /* 劍法(67 天問雙誅 = 頭目招,Tide #332) */
     { 71, 25, 72, 0 },                                /* 劍陣 */
     { 4, 30, 15, 0 },                                 /* 刀 */
     { 81, 23, 0 },                                    /* 剪 / 網 */
     { 79, 7, 58, 35, 3, 0 },                          /* 掌 / 指 / 拳 */
-    { 20, 14, 0 },                                    /* 爆 / 擊 */
-    { 13, 78, 0 },                                    /* 暗器 */
+    { 20, 14, 64, 65, 0 },                            /* 爆 / 擊(64 無雙煉砲、65 圓滿神通煉砲 = 頭目招;65 實測是全部招裡最強的,放在最後一階當終極招,Tide #332) */
+    { 13, 78, 63, 0 },                                /* 暗器(63 四門獄球 = 頭目招,Tide #332) */
     { 11, 54, 1, 55, 0 },                             /* 火 */
-    { 45, 44, 47, 0 },                                /* 四靈 */
-    { 5, 31, 0 },                                     /* 分身 */
+    { 45, 44, 47, 62, 0 },                            /* 四靈(62 天降光獄 = 頭目招,Tide #332) */
+    { 5, 31, 0 },                                     /* 分身(69 一魔五化、75 一魔十化 實測比 31 弱很多(分身改成主角陣營後也只打得到一點),先不放,Tide #332) */
     { 38, 40, 33, 17, 29, 32, 10, 36, 9, 0 },         /* 天地 / 道 / 佛(27 氣傲天蒼 實測 11 秒內放不出來,先不放) */
 };
 static int tree_of(int id) { int g, i; for (g = 0; g < (int)(sizeof SK_TREE / sizeof SK_TREE[0]); g++) for (i = 0; SK_TREE[g][i]; i++) if (SK_TREE[g][i] == id) return g; return -1; }
@@ -2342,6 +2352,12 @@ static void cmd_tick(void) {
             unsigned ad = 0, v = 0; sscanf(line + 5, "%i %i", &ad, &v);
             __try { *(unsigned *)ad = v; mlog("poke %08x = %08x", ad, v); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("poke: fault"); }
         }
+        else if (sscanf(line, "ehpset %i", &a) == 1) { unsigned char **t = obj_table(); int i, n_ = 0;      /* 測試:場上敵人的命與上限都設成 a(招式強度實測:命夠厚就不會死,看總命掉多少 = 這招打出的總傷害;Tide #332) */
+            for (i = 1; t && i < OBJ_SLOTS; i++) { unsigned char *o = t[i], *sb_; if (o && IS_CHAR(o) && (I32(o, 0x100) & 2) && I32(o, 0xfc) && (sb_ = *(unsigned char **)(o + 0x1a4)) != NULL) { I32(sb_, 0x54) = a; I32(sb_, 0x50) = a; n_++; } }
+            mlog("ehpset: %d enemies -> %d", n_, a); }
+        else if (sscanf(line, "charfac %i %i", &a, &b) == 2) { unsigned char **t = obj_table(); int i, n_ = 0;      /* 測試:char a 的物件陣營改成 b(一魔五化 / 十化叫出來的分身是敵方陣營;Tide #332) */
+            for (i = 1; t && i < OBJ_SLOTS; i++) { unsigned char *o = t[i]; if (o && IS_CHAR(o) && I32(o, 0xfc) == a) { I32(o, 0x100) = (I32(o, 0x100) & ~7) | b; n_++; } }
+            mlog("charfac: %d objects of char %d -> fac %d", n_, a, b); }
         else if (!strncmp(line, "ehp", 3)) { unsigned char **t = obj_table(), *pl_ = lead_obj(); int i, n_ = 0, sum_ = 0, near_ = 0;      /* 測試:場上敵人總命(看某招有沒有真的打到) */
             for (i = 1; t && pl_ && i < OBJ_SLOTS; i++) { unsigned char *o = t[i], *sb_; if (o && IS_CHAR(o) && (I32(o, 0x100) & 2) && I32(o, 0xfc) && (sb_ = *(unsigned char **)(o + 0x1a4)) != NULL) { int dx = (I32(o, 0x14) - I32(pl_, 0x14)) >> 16, dy = (I32(o, 0x18) - I32(pl_, 0x18)) >> 16; n_++; sum_ += I32(sb_, 0x50); if (dx * dx + dy * dy < 200 * 200) near_++; } }
             mlog("ehp: %d enemies (%d within 200px) total hp %d", n_, near_, sum_); }
