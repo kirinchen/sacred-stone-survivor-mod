@@ -309,6 +309,7 @@ static int is_big_surf(void *s) { int i; for (i = 0; i < 8; i++) if (s && g_big_
 static void rg_f9(void);
 static int  rg_ui_open(void);
 static int  ui_menu_open(void);
+static int  skp_hit(int x, int y);      /* 技能面板:點到第幾格(-1 = 沒點到) */
 static int g_mx = -100, g_my = -100, g_cur_dirty, g_cur_saved, g_cur_sx, g_cur_sy;      /* 選單裡自己畫的滑鼠游標(見 cur_draw) */
 static void ui_present(void);
 static int  rg_upg_ok(void);
@@ -560,6 +561,7 @@ static void wasd_patch(int on) {
         patched = on; mlog("wasd patch: original W/A/S/D dodge hotkey %s", on ? "off" : "back on");
     } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("wasd patch: fault"); }
 }
+static int slot_state(unsigned char *pl, int s, DWORD now); static int slot_next_ready(unsigned char *pl, int from, DWORD now, int *list_idx); static const wchar_t *cast_blocked(unsigned char *pl);
 static void surv_tick(void) {
     unsigned char **t, *pl, *sb; DWORD now; int alive, n, k, i;
     if (!g_surv || v1_paused()) return;
@@ -574,6 +576,8 @@ static void surv_tick(void) {
     if (g_manual) {      /* 把原作「目前選的招」對到模組選的那一格 */
         int cur_ = I32(sb, 0x28), *b_ = *(int **)(sb + 0xa0), *e_ = *(int **)(sb + 0xa4), i_, want_ = -1;
         if (g_sel_slot >= g_slot_n) g_sel_slot = 0;
+        if (g_slot_n > 1 && !g_menu && !cast_blocked(pl) && slot_state(pl, g_sel_slot, now)) {      /* 選的那格冷卻中 / 持續中 / 內力不夠 → ▶ 自動移到下一格能放的(Kirin 2026-12-17);整個不能放(空中等)時不動 */
+            int s2_ = slot_next_ready(pl, g_sel_slot, now, NULL); if (s2_ >= 0) { g_sel_slot = s2_; g_auto_next_n++; } }
         if (cur_ >= 0 && cur_ < 4 && g_slot_n > 0) {
             if (!g_hot_saved) { g_hot_saved = 1; g_hot_cur = cur_; g_hot_val = I32(sb, 0x2c + 4 * cur_); mlog("hotbar: saved cur=%d value=%d", g_hot_cur, g_hot_val); }
             for (i_ = 0; b_ && b_ + i_ < e_; i_++) if (b_[i_] == g_slot_id[g_sel_slot]) { want_ = i_; break; }
@@ -915,6 +919,41 @@ static void fld_reset(unsigned char *pl) {      /* 開局:清掉上一局 / 劇�
     if (!pl) return; b = *(int **)(pl + 0x1d8); e = *(int **)(pl + 0x1dc);
     if (b && e > b) { mlog("field: cleared %d stale move(s) at run start (first %d)", (int)(e - b), *b); *(int **)(pl + 0x1dc) = b; }
 }
+/* 每格現在能不能放(Kirin 2026-12-17:放不出來要自動換下一招、不能放要有 disable 的樣子)。
+ * 0 = 能放;1 = 冷卻中;2 = 持續中(同一招還在場上,原作不給再放;卡住超過門檻的 my_cast 會拿掉 → 算能放);3 = 內力不夠;4 = 空格 */
+/* 🔴 原作 0x446e10 不是「檢查」:內力夠就直接扣(sb+0x58 -= 招式表 +0x28)。之前寫放招紀錄時叫它 → 每次被拒絕都偷扣一次內力;這裡自己比 */
+static int mp_ok(unsigned char *pl, int id) { int r = 1; __try { unsigned char *d = game_movedef(id), *sb = *(unsigned char **)(pl + 0x1a4); if (d && sb) r = I32(sb, 0x58) >= I32(d, 0x28); } __except (EXCEPTION_EXECUTE_HANDLER) { } return r; }
+static int slot_state(unsigned char *pl, int s, DWORD now) {
+    int id;
+    if (s < 0 || s >= g_slot_n) return 4;
+    id = g_slot_id[s];
+    if (CD_TIMED && (int)(now - g_slot_ready[s]) < 0) return 1;
+    __try { if (id > 0 && id < FLD_N && fld_has(pl, id) && !(g_fld_t[id] && g_fld_max && (int)(now - g_fld_t[id]) > (fld_long(id) ? g_fld_max_long : g_fld_max))) return 2; } __except (EXCEPTION_EXECUTE_HANDLER) { }
+    if (!mp_ok(pl, id)) return 3;
+    return 0;
+}
+/* 從第 from 格的下一格起找第一個能放、且在原作招式清單裡的格;*list_idx = 它在清單裡第幾招。找不到回 -1 */
+static int slot_next_ready(unsigned char *pl, int from, DWORD now, int *list_idx) {
+    unsigned char *sb = *(unsigned char **)(pl + 0x1a4); int j, i, *b, *e;
+    if (!sb || g_slot_n <= 0) return -1;
+    b = *(int **)(sb + 0xa0); e = *(int **)(sb + 0xa4);
+    for (j = 1; j <= g_slot_n; j++) { int s2 = ((from < 0 ? -1 : from) + j) % g_slot_n;
+        if (s2 == from || slot_state(pl, s2, now)) continue;
+        for (i = 0; b && b + i < e; i++) if (b[i] == g_slot_id[s2]) { if (list_idx) *list_idx = i; return s2; } }
+    return -1;
+}
+/* 整個不能放招(每一格都一樣):空中(龍氣劍進化那種飛起來)、跳躍鏈、上一招還在放、腳本長鎖 → 回原因;能放回 NULL。
+ * 受創 / 普攻收招的動作鎖不算:my_cast 會解開再放(g_castfix) */
+static const wchar_t *cast_blocked(unsigned char *pl) {
+    int lk = I32(pl, 0x188), b0 = I32(pl, 0xb0), k = I32(pl, 0x184);
+    if (I32(pl, 0x1c) > 0 || (b0 >= 0x19 && b0 <= 0x1b) || (k >= 5 && k <= 7)) return L"空中";
+    if (lk <= 0) return NULL;
+    if (b0 >= 0xc && b0 <= 0x10) return L"出招中";
+    if (!g_castfix || !lock_breakable(pl)) return L"動作中";
+    return NULL;
+}
+static int lead_stunned(unsigned char *pl) { return I32(pl, 0xb0) == 0x13; }      /* 被敵人打到的受創僵直 = 受創動作 b0 0x13(實測每次約 0.5 秒;b4 0x13 + 動作鎖只有 62 ms,看不到) */
+static int g_cast_depth;
 static void __fastcall my_cast(void *obj, int edx_, int idx, int tid, int wx, int wy) {
     unsigned char *pl = (unsigned char *)obj, *sb; int id = 0, s, mp0; DWORD now = GetTickCount();
     if (!g_surv || !g_cd_on || I32(pl, 0xfc) != g_surv_lead || !(sb = *(unsigned char **)(pl + 0x1a4))) { g_cast_tramp(obj, 0, idx, tid, wx, wy); return; }
@@ -925,12 +964,9 @@ static void __fastcall my_cast(void *obj, int edx_, int idx, int tid, int wx, in
         for (k_ = 0; k_ < 8; k_++) { for (i_ = 0; i_ < g_evo_nmap; i_++) if (g_evo_map[i_].from == n_) { n_ = g_evo_map[i_].to; break; } if (i_ == g_evo_nmap) break; }
         if (n_ != id && slot_of(n_) >= 0) for (i_ = 0; b_ && b_ + i_ < e_; i_++) if (b_[i_] == n_) { idx = i_; id = n_; s = slot_of(n_); break; }
     }
-    if (s >= 0 && g_manual && (int)(now - g_slot_ready[s]) < 0) {      /* 還在冷卻:換下一格冷卻好的 */
-        int j_, i_, *b_ = *(int **)(sb + 0xa0), *e_ = *(int **)(sb + 0xa4);
-        for (j_ = 1; j_ < g_slot_n; j_++) { int s2_ = (s + j_) % g_slot_n, f_ = -1;
-            if ((int)(now - g_slot_ready[s2_]) < 0) continue;
-            for (i_ = 0; b_ && b_ + i_ < e_; i_++) if (b_[i_] == g_slot_id[s2_]) { f_ = i_; break; }
-            if (f_ >= 0) { s = s2_; idx = f_; id = g_slot_id[s2_]; g_sel_slot = s2_; g_auto_next_n++; break; } }
+    if (s >= 0 && g_manual && slot_state(pl, s, now)) {      /* 冷卻中 / 持續中 / 內力不夠:換下一格能放的 */
+        int f_ = -1, s2_ = slot_next_ready(pl, s, now, &f_);
+        if (s2_ >= 0) { s = s2_; idx = f_; id = g_slot_id[s2_]; g_sel_slot = s2_; g_auto_next_n++; }
     }
     if (s < 0 || (CD_TIMED && (int)(now - g_slot_ready[s]) < 0)) { g_cd_block++; return; }
     mp0 = I32(sb, 0x58);
@@ -950,7 +986,7 @@ static void __fastcall my_cast(void *obj, int edx_, int idx, int tid, int wx, in
         g_cast_tramp(obj, 0, idx, tid, wx, wy);
         if (I32(sb, 0x58) < mp0) { g_lockbreak_n++; if (g_manual) mlog("PLAYER cast broke lock: move=%d lock188=%d b0=%d", id, lk_, b0_); }
         else { int f_ = 0, m_ = 1, *fb_ = *(int **)(pl + 0x1d8), *fe_ = *(int **)(pl + 0x1dc), k_; char fl_[64] = ""; int n_ = 0;
-            __try { f_ = ((int (__fastcall *)(void *, int, int))0x442e30)(pl, 0, id) & 0xff; m_ = ((int (__fastcall *)(void *, int, int))0x446e10)(pl, 0, id) & 0xff;
+            __try { f_ = ((int (__fastcall *)(void *, int, int))0x442e30)(pl, 0, id) & 0xff; m_ = mp_ok(pl, id);
                 for (k_ = 0; fb_ && fb_ + k_ < fe_ && k_ < 8; k_++) n_ += _snprintf(fl_ + n_, 64 - n_, "%d,", fb_[k_]); } __except (EXCEPTION_EXECUTE_HANDLER) { }
             if (g_manual) mlog("PLAYER lock break did not help: move=%d idx=%d field=%d mpok=%d b0=%d b4=%d active=[%s]", id, idx, f_, m_, I32(pl, 0xb0), I32(pl, 0xb4), fl_);
             I32(pl, 0x188) = lk_; }      /* 還是沒放出來(別的原因)→ 動作鎖放回去 */
@@ -959,11 +995,18 @@ static void __fastcall my_cast(void *obj, int edx_, int idx, int tid, int wx, in
     if (I32(sb, 0x58) < mp0) { g_slot_ready[s] = now + move_cd_ms(id); if (g_manual) { g_cast_n++; mlog("PLAYER cast move=%d mp %d->%d cd=%dms (from %p, target %d at %d,%d)", id, mp0, I32(sb, 0x58), move_cd_ms(id), _ReturnAddress(), tid, wx, wy); } }
     else if (g_manual) {      /* 原作沒放出來:照 0x446fc0 的檢查順序記原因(lock = 動作鎖 +0x188;b0 4–16 是出手中 → 原作排隊收招後放;hit = 受創 b4 0x13;field = 同一招還在場上 +0x1d8;mp = 內力不夠) */
         int b0_ = I32(pl, 0xb0), b4_ = I32(pl, 0xb4), lk_ = I32(pl, 0x188), fld_ = 0, mpok_ = 1; const char *why_;
-        __try { fld_ = ((int (__fastcall *)(void *, int, int))0x442e30)(pl, 0, id) & 0xff; mpok_ = ((int (__fastcall *)(void *, int, int))0x446e10)(pl, 0, id) & 0xff; } __except (EXCEPTION_EXECUTE_HANDLER) { }
+        __try { fld_ = ((int (__fastcall *)(void *, int, int))0x442e30)(pl, 0, id) & 0xff; mpok_ = mp_ok(pl, id); } __except (EXCEPTION_EXECUTE_HANDLER) { }
         why_ = lk_ ? (b0_ >= 4 && b0_ <= 16 ? "lock-attacking" : "lock") : b4_ == 0x13 ? "hit" : fld_ ? "field" : !mpok_ ? "mp" : "other";
         g_refuse_n++;
-        if (g_castfix && s >= 0) { g_slot_ready[s] = now + 400; }      /* 這一招現在放不出來 → 0.4 秒內先換別格,不要一直卡在同一招 */
         mlog("PLAYER cast refused by game: move=%d why=%s b0=%d b4=%d lock188=%d kind184=%d mp=%d cmd=%d f7c=%08x", id, why_, b0_, b4_, lk_, I32(pl, 0x184), mp0, I32(pl, 0x134), I32(pl, 0x7c));
+        if (!lk_ && b4_ != 0x13 && !cast_blocked(pl) && s >= 0) {      /* 只有這一招的問題(持續中 / 內力 / 其他)→ 這格 0.4 秒內先不選,馬上改放下一格能放的。
+                                                                        * 空中 / 出招中 / 受創這種每格都一樣的不換、不罰(舊版每格都被罰 0.4 秒 → 落地後選到的招亂跳) */
+            int f_ = -1, s2_;
+            if (g_castfix) g_slot_ready[s] = now + 400;
+            if (!g_cast_depth && (s2_ = slot_next_ready(pl, s, now, &f_)) >= 0) {
+                g_sel_slot = s2_; g_auto_next_n++; mlog("PLAYER cast: move %d refused (%s) -> trying slot %d move %d", id, why_, s2_ + 1, g_slot_id[s2_]);
+                g_cast_depth = 1; my_cast(obj, 0, f_, tid, wx, wy); g_cast_depth = 0; }
+        }
     }      /* 原作沒放出來(Kirin 2026-11-25 卡住那段沒有紀錄) */
 }
 static void *hook_inline(unsigned char *fn, void *hook, int n) {     /* n = 開頭要搬走的完整指令長度(≥ 5,不能含相對位址) */
@@ -1425,6 +1468,9 @@ static LRESULT CALLBACK my_wndproc(HWND h, UINT m, WPARAM w, LPARAM l_orig) {
     if (g_surv && !g_manual && (m == WM_KEYDOWN || m == WM_KEYUP) && (w == 'W' || w == 'A' || w == 'S' || w == 'D')) {      /* WASD 走路:不給原作 */
         int b = w == 'W' ? 1 : w == 'A' ? 2 : w == 'S' ? 4 : 8; if (m == WM_KEYDOWN) g_wasd |= b; else g_wasd &= ~b; return 0; }
     if (m == WM_MOUSEMOVE) { int nx_ = (short)LOWORD(l), ny_ = (short)HIWORD(l); if (nx_ != g_mx || ny_ != g_my) { g_mx = nx_; g_my = ny_; if (ui_menu_open()) g_cur_dirty = 1; } }
+    if (g_surv && g_manual && g_cd_on && !g_menu && !ui_menu_open() && (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP || m == WM_LBUTTONDBLCLK)) {      /* 點技能面板 = 選那格(不給原作:底下是原作的物品框) */
+        int h_ = skp_hit((short)LOWORD(l), (short)HIWORD(l));
+        if (h_ >= 0) { if (m == WM_LBUTTONDOWN && h_ < g_slot_n) { g_sel_slot = h_; g_sel_n++; mlog("panel click: slot %d", h_ + 1); } return 0; } }
     if (g_menu && g_menu_drawn && m == WM_LBUTTONDOWN) { int x_ = (short)LOWORD(l), y_ = (short)HIWORD(l), i_;      /* 升級選單用滑鼠點:三行各 36 px 高(跟畫的位置一樣) */
         for (i_ = 0; i_ < 3; i_++) if (x_ >= 100 && x_ < 550 && y_ >= 174 + i_ * 36 && y_ < 174 + i_ * 36 + 34) { menu_pick(i_ + 1); break; }
         return 0; }
@@ -1532,6 +1578,55 @@ static void cur_tick(void) {      /* 暫停中滑鼠動了 → 重送一幀(最�
     g_cur_dirty = 0; last = now;
     if (ui_menu_open() && ui_paused()) ui_present();
 }
+/* ---- 技能面板(Kirin 2026-12-17)--------------------------------------------------------
+ * 原作左下的「技」欄只放得下目前選的那一招(會跟著 ▶ 換),6 格放不下 → 畫在下方 HUD 中間(原作物品框 + 地名那塊,x 242–404、y 388–478),
+ * 2 欄 × 3 列,點一下 = 選那格。每格:數字鍵 + 招名(Lv),第二行是狀態;冷卻中有橘色倒數條。
+ * 整個不能放(空中 / 出招中 / 動作中)→ 6 格全部變灰、寫原因;被敵人打到僵直 → 外框變紅、頭像上蓋「僵直」。 */
+#define SKP_X 242
+#define SKP_Y 388
+#define SKP_CW 81
+#define SKP_CH 30
+static HFONT g_font_k;
+static int skp_hit(int x, int y) { if (x < SKP_X || x >= SKP_X + 2 * SKP_CW || y < SKP_Y || y >= SKP_Y + 3 * SKP_CH) return -1; return (y - SKP_Y) / SKP_CH * 2 + (x - SKP_X) / SKP_CW; }
+static void skp_fill(HDC dc, int l, int t, int r, int b, COLORREF c) { RECT rc; HBRUSH br = CreateSolidBrush(c); rc.left = l; rc.top = t; rc.right = r; rc.bottom = b; FillRect(dc, &rc, br); DeleteObject(br); }
+static void skp_text(HDC dc, RECT *clip, int x, int y, COLORREF c, const wchar_t *s, int right) {
+    int n = (int)wcslen(s); SIZE sz;
+    if (right) { GetTextExtentPoint32W(dc, s, n, &sz); x -= sz.cx; }
+    SetTextColor(dc, c); ExtTextOutW(dc, x, y, ETO_CLIPPED, clip, s, n, NULL);
+}
+static void skill_panel_draw(HDC dc) {
+    static DWORD frozen; unsigned char *pl = lead_obj(); const wchar_t *blk = NULL; int stun = 0, i; DWORD now; wchar_t nm[32], buf[48]; HGDIOBJ of;
+    if (!g_menu) frozen = GetTickCount(); now = frozen;      /* 升級選單開著(暫停)時倒數停住 */
+    if (pl) __try { blk = cast_blocked(pl); stun = lead_stunned(pl); } __except (EXCEPTION_EXECUTE_HANDLER) { pl = NULL; }
+    if (!g_font_k) g_font_k = CreateFontW(-12, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, NONANTIALIASED_QUALITY, 0, L"Microsoft JhengHei");
+    of = SelectObject(dc, g_font_k ? (HGDIOBJ)g_font_k : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT);
+    skp_fill(dc, SKP_X - 2, SKP_Y - 2, SKP_X + 2 * SKP_CW + 1, SKP_Y + 3 * SKP_CH + 1, stun ? RGB(230, 30, 30) : RGB(8, 10, 14));
+    for (i = 0; i < 6; i++) {
+        int l = SKP_X + (i % 2) * SKP_CW, t = SKP_Y + (i / 2) * SKP_CH, r = l + SKP_CW - 1, b = t + SKP_CH - 1, st = 4, left = 0, sel = g_manual && i == g_sel_slot && i < g_slot_n;
+        RECT rc; COLORREF fg; const wchar_t *s2;
+        rc.left = l + 2; rc.top = t; rc.right = r - 1; rc.bottom = b;
+        if (i >= g_slots) { skp_fill(dc, l, t, r, b, RGB(20, 20, 24)); continue; }      /* 還沒買的格 */
+        if (i >= g_slot_n) { skp_fill(dc, l, t, r, b, RGB(30, 30, 36)); _snwprintf(buf, 48, L"%d 空", i + 1); buf[47] = 0; skp_text(dc, &rc, l + 4, t + 8, RGB(110, 110, 120), buf, 0); continue; }
+        if (pl) { st = slot_state(pl, i, now); left = (int)(g_slot_ready[i] - now); }
+        skp_fill(dc, l, t, r, b, blk ? RGB(46, 46, 50) : st ? RGB(36, 30, 26) : sel ? RGB(40, 70, 36) : RGB(18, 46, 70));
+        if (st == 1 && !blk) { int tot = move_cd_ms(g_slot_id[i]), fw = tot > 0 ? (int)((double)(r - l) * left / tot) : 0; if (fw > r - l) fw = r - l; if (fw > 0) skp_fill(dc, l, b - 4, l + fw, b, RGB(230, 140, 40)); }
+        if (sel && !blk) { HBRUSH br = CreateSolidBrush(RGB(255, 230, 80)); RECT f; f.left = l; f.top = t; f.right = r; f.bottom = b; FrameRect(dc, &f, br); f.left++; f.top++; f.right--; f.bottom--; FrameRect(dc, &f, br); DeleteObject(br); }
+        def_name(game_movedef, g_slot_id[i], nm, 32);
+        _snwprintf(buf, 48, L"%d %s", i + 1, nm); buf[47] = 0;
+        fg = blk ? RGB(120, 120, 124) : st ? RGB(170, 160, 150) : sel ? RGB(255, 255, 150) : RGB(210, 238, 255);
+        skp_text(dc, &rc, l + 4, t + 2, fg, buf, 0);
+        { int lv_ = rank_of(g_slot_id[i]); if (lv_ > 1) { _snwprintf(buf, 48, L"Lv%d", lv_); buf[47] = 0; skp_text(dc, &rc, l + 4, t + 15, blk ? RGB(110, 110, 114) : RGB(170, 200, 170), buf, 0); } }
+        s2 = blk ? blk : st == 2 ? L"持續中" : st == 3 ? L"內力不足" : sel ? L"▶ 右鍵" : L"可施放";
+        if (st == 1 && !blk) { _snwprintf(buf, 48, L"%.1f 秒", left / 1000.0); buf[47] = 0; s2 = buf; }
+        skp_text(dc, &rc, r - 3, t + 15, blk ? RGB(150, 150, 150) : st == 1 ? RGB(255, 180, 80) : st ? RGB(255, 120, 100) : sel ? RGB(255, 255, 150) : RGB(120, 220, 140), s2, 1);
+    }
+    if (stun) {      /* 頭像上蓋「僵直」(頭像在 HUD 左邊 x 0–95) */
+        skp_fill(dc, 6, 392, 90, 414, RGB(200, 20, 20)); SelectObject(dc, g_font ? (HGDIOBJ)g_font : (HGDIOBJ)g_font_k);
+        { RECT rc; rc.left = 6; rc.top = 392; rc.right = 90; rc.bottom = 414; skp_text(dc, &rc, 28, 392, RGB(255, 255, 255), L"僵直", 0); }
+    }
+    SelectObject(dc, of); SetBkMode(dc, OPAQUE); SetBkColor(dc, RGB(0, 0, 0));
+}
 static void draw_overlay(HDC dc) {
     wchar_t buf[160]; int n; HGDIOBJ of = NULL;
     cur_restore(dc);
@@ -1555,20 +1650,9 @@ static void draw_overlay(HDC dc) {
             n = _snwprintf(buf, 160, L"結束!存活 %u 秒  擊殺 %d   (F9 收起)", ms / 1000, g_surv_kills);
             TextOutW(dc, 120, 60, buf, n);
         }
-        if (g_surv && g_cd_on) {            /* 技能格:名字 + CD 剩幾秒 */
-            int i, x = 4, yy_ = 48; wchar_t nm[32]; DWORD tn = g_menu ? 0 : GetTickCount(); unsigned char *lp_ = lead_obj();
-            for (i = 0; i < g_slots && i < SLOT_MAX; i++) {
-                int left = (i < g_slot_n && tn && CD_TIMED) ? (int)(g_slot_ready[i] - tn) : 0, on_ = 0; SIZE sz;
-                if (i < g_slot_n && left <= 0 && lp_) __try { on_ = fld_has(lp_, g_slot_id[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { }      /* 上一發還在場上(劍陣類 10–17 秒)→ 原作不給再放,格子顯示「持續中」 */
-                if (i < g_slot_n) { def_name(game_movedef, g_slot_id[i], nm, 32); { int lv_ = rank_of(g_slot_id[i]); if (lv_ > 1) { wchar_t t_[8]; _snwprintf(t_, 8, L" Lv%d", lv_); t_[7] = 0; wcsncat(nm, t_, 31 - wcslen(nm)); } } { wchar_t kc_ = (wchar_t)(L'1' + i); if (left > 0) n = _snwprintf(buf, 160, L"[%c %s %.1f]", kc_, nm, left / 1000.0); else if (on_) n = _snwprintf(buf, 160, L"[%c %s 持續中]", kc_, nm); else n = _snwprintf(buf, 160, (g_manual && i == g_sel_slot) ? L"▶[%c %s]" : L"[%c %s]", kc_, nm); } }
-                else n = _snwprintf(buf, 160, L"[%d 空]", i + 1);
-                SetTextColor(dc, i >= g_slot_n ? RGB(140, 140, 140) : (left > 0 || on_) ? RGB(255, 170, 60) : (g_manual && i == g_sel_slot) ? RGB(255, 255, 120) : RGB(120, 220, 255));
-                GetTextExtentPoint32W(dc, buf, n, &sz); if (x + sz.cx > 636 && x > 4) { x = 4; yy_ += 22; }      /* 技能格多的時候一行放不下(6 格實測最後一格被切掉)→ 換行 */
-                TextOutW(dc, x, yy_, buf, n); x += sz.cx + 6;
-            }
-        }
+        if (g_surv && g_cd_on) skill_panel_draw(dc);      /* 技能格畫在下方 HUD 中間(原作物品框 + 地名那塊;Kirin 2026-12-17:原本在左上會擋到怪) */
         if (g_toast[0] && (int)(GetTickCount() - g_toast_until) < 0 && !g_menu) {
-            SetTextColor(dc, RGB(120, 255, 120)); TextOutW(dc, 4, g_rg ? 96 : 72, g_toast, (int)wcslen(g_toast));
+            SetTextColor(dc, RGB(120, 255, 120)); TextOutW(dc, 4, 48, g_toast, (int)wcslen(g_toast));
         }
         if (g_menu) {
             int i; RECT r = { 90, 130, 550, 300 }; wchar_t lab[64];
@@ -2060,7 +2144,9 @@ static void goto_skip_movie(DWORD now) {
 }
 /* 沒有存檔時從標題開新遊戲:照玩家的操作點三下(遊戲開始 → 標準遊戲 → 難度 普通 → 確定),座標是原作 640×480 的,照視窗大小換算 */
 /* 標題的「確定」最後會叫 0x414e90(標題物件, 難度)開新遊戲(實測走 0x420f98;0x414c7c 也掛)→ 掛在那裡,知道三下點擊有沒有真的生效 */
-static void __fastcall ng_newgame(void *self, int edx, int diff) { g_ng_started = 1; mlog("new game started (difficulty %d)", diff); ((void (__fastcall *)(void *, int, int))0x414e90)(self, 0, diff); }
+static int g_newgame_ok;      /* 按下了開新遊戲的「確定」、還沒進地圖:這段的影片(開場動畫 mv01)照原作播,標題閒置的片頭才擋(rg_movie) */
+static void __fastcall ng_newgame(void *self, int edx, int diff) { g_ng_started = 1; g_newgame_ok = 1; mlog("new game started (difficulty %d)", diff); ((void (__fastcall *)(void *, int, int))0x414e90)(self, 0, diff); }
+static void ng_hook_install(void) { static int done; if (!done) { done = 1; rg_patch_call(0x420f98, 0x414e90, (void *)ng_newgame); rg_patch_call(0x414c7c, 0x414e90, (void *)ng_newgame); } }
 static void ng_click(int x, int y) {
     RECT rc; LPARAM lp;
     if (!g_hwnd) return;
@@ -2113,7 +2199,7 @@ static void map_tick(void) {
             { static DWORD lg_; if (g_title_slot < 0 && now - lg_ > 3000) { lg_ = now; mlog("goto_map: waiting at title (new game) gs10=%p sc15c=%x", *(void **)(gs + 0x10), I32(sc, 0x15c)); } }
             if (!g_goto_loaded) { g_goto_loaded = 1;
                 if (g_title_slot >= 0) { mlog("goto_map: at title -> load slot 0x%x first", g_title_slot); ((void (__fastcall *)(void *, int, int))0x4261b0)(GAME_APP, 0, g_title_slot); }
-                else { static int hooked_; if (!hooked_) { hooked_ = 1; rg_patch_call(0x420f98, 0x414e90, (void *)ng_newgame); rg_patch_call(0x414c7c, 0x414e90, (void *)ng_newgame); }
+                else { ng_hook_install();
                     mlog("goto_map: at title, no save -> new game first"); g_ng_step = 1; g_ng_t = g_ng_t0 = now; g_ng_busy = 1; g_ng_started = 0; g_ng_try = 0;
                     { HANDLE th_ = CreateThread(NULL, 0, ng_box_thread, NULL, 0, NULL); if (th_) CloseHandle(th_); } }
             }
@@ -2215,6 +2301,7 @@ static void cmd_tick(void) {
         else if (!strncmp(line, "strand", 6)) { unsigned char *p_ = lead_obj(); if (p_) { I32(p_, 0x188) = 9975; I32(p_, 0x184) = 4; I32(p_, 0x1c) = 200 << 16; I32(p_, 0x7c) &= ~0x10; mlog("strand: lead put in the air like a broken move script"); } }      /* 測試:做出般若懺腳本斷掉的狀態 */
         else if (sscanf(line, "mpfill %i", &a) == 1) { g_mpfill = a; mlog("mpfill %d", a); }      /* 測試:主角內力每幀補滿 */
         else if (sscanf(line, "wasd %i", &a) == 1) { g_wasd = a; mlog("wasd %d", a); }
+        else if (sscanf(line, "titlemovie %i", &a) == 1) { g_title_movie = a; mlog("titlemovie=%d", a); }
         else if (sscanf(line, "fsshadow %i", &a) == 1) { g_fs_shadow = a; mlog("fsshadow=%d (locks redirected %d, dc %d, presents %d, fail %d)", a, g_fs_lockn, g_fs_dcn, g_fs_n, g_fs_fail); }
         else if (sscanf(line, "fieldmax %i %i", &a, &b) == 2) { g_fld_max = a; g_fld_max_long = b; mlog("field max %d / long %d ms", a, b); }
         else if (sscanf(line, "fieldmax %i", &a) == 1) { g_fld_max = a; mlog("field max %d ms (fixed %d, longest normal %d)", a, g_fld_fix_n, g_fld_long); }

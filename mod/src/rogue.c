@@ -209,10 +209,13 @@ static void rg_patch_call(unsigned site, unsigned expect, void *fn) {
     if (VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) { *(int *)(p + 1) = (int)fn - (int)(site + 5); VirtualProtect(p, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), p, 5); }
 }
 /* 標題畫面停太久,原作的腳本會播開場動畫(腳本指令「播動畫」0x43ec10 → app 的播放 0x422eb0;Kirin 2026-11-26:「選單停太久又會跳開場動畫」)。
- * 倖存者選單開著時不播;其他時候照原作。 */
-static int g_movie_skip;
+ * 倖存者選單開著時不播;標題畫面(還沒進任何地圖)閒置也不播(Kirin 2026-12-19:玩家回報「進不了主畫面,一直重播過場動畫」—— 放著跑回來應該停在標題)。
+ * 實測呼叫鏈 0x414633 → … → 0x43ec21 → 0x422f2d 建立影片畫面(閒置片頭是 mv01-2)。開新遊戲的開場動畫 mv01 也走這裡 → 按下開新遊戲「確定」(ng_newgame)後到進地圖前照原作播;劇情裡的影片在地圖裡,照原作。
+ * 測試指令 titlemovie 1 = 標題照原作播。 */
+static int g_movie_skip, g_title_movie;
 static void __fastcall rg_movie(void *app, int edx_, const char *name) {
     if (rg_ui || rg_state == RG_LOAD) { if (g_movie_skip++ < 20) mlog("movie skipped (survivor menu open / run loading): %s", name ? name : "?"); return; }
+    if (!g_title_movie && !rg_in_stage() && !g_newgame_ok) { if (g_movie_skip++ < 20) mlog("movie skipped (title idle): %s", name ? name : "?"); return; }
     ((void (__fastcall *)(void *, int, const char *))0x422eb0)(app, 0, name);
 }
 static void rg_movie_hook(void) { static int done; if (!done) { done = 1; rg_patch_call(0x43ec1c, 0x422eb0, (void *)rg_movie); } }      /* 選單一打開就要裝(標題畫面還沒開過局) */
@@ -1067,7 +1070,8 @@ static int rg_input(UINT m, WPARAM w, LPARAM l) {
 }
 static void rg_tick(void) {
     static int loaded; DWORD now = GetTickCount(); unsigned char *app = GAME_APP;
-    if (!loaded) { loaded = 1; meta_load(); }
+    if (!loaded) { loaded = 1; meta_load(); rg_movie_hook(); ng_hook_install(); }
+    if (g_newgame_ok && rg_in_stage()) g_newgame_ok = 0;      /* 進了地圖:之後回到標題閒置又要擋 */      /* 標題閒置不播片頭:一啟動就要裝 */
     __try {
         if (rg_ui && rg_in_stage() && app) {
             if (!app[0x12]) v1_pause(1);
