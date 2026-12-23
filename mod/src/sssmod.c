@@ -911,13 +911,26 @@ static int g_refuse_n, g_castfix = 1, g_lockbreak_n;
  * 正常在場上多久(實測):多數 1.6–4.6 秒;五行劍陣 25、一劍令紅塵 68 是留在場上的陣,10–17 秒 → 門檻:陣類(fld_long)20 秒、其他 8 秒。 */
 #define FLD_N 512
 static int fld_long(int id) { switch (id) { case 5: case 25: case 53: case 56: case 57: case 59: case 62: case 63: case 64: case 65: case 67: case 68: case 69: case 71: case 72: case 75: return 1; } return 0; }      /* 原作 0x446f30 固定列的「陣」類(不看招式種類都進清單) */
-static DWORD g_fld_t[FLD_N]; static int g_fld_max = 8000, g_fld_max_long = 20000, g_fld_fix_n, g_fld_long;
+static DWORD g_fld_t[FLD_N]; static int g_fld_watch = 1, g_fld_max = 8000, g_fld_max_long = 20000, g_fld_fix_n, g_fld_long;
 static int fld_has(unsigned char *pl, int id) { int *b = *(int **)(pl + 0x1d8), *e = *(int **)(pl + 0x1dc); for (; b && b < e; b++) if (*b == id) return 1; return 0; }
 static void fld_reset(unsigned char *pl) {      /* 開局:清掉上一局 / 劇情留下的場上招式 */
     int *b, *e;
     memset(g_fld_t, 0, sizeof g_fld_t); g_fld_fix_n = 0; g_fld_long = 0;
     if (!pl) return; b = *(int **)(pl + 0x1d8); e = *(int **)(pl + 0x1dc);
     if (b && e > b) { mlog("field: cleared %d stale move(s) at run start (first %d)", (int)(e - b), *b); *(int **)(pl + 0x1dc) = b; }
+}
+/* 每幀看技能格裡的招有沒有卡在「還在場上」(玩家回報 2026-12-24,v0.1.9:飛到空中放的招之後一直灰著,放別的招也不會恢復):
+ * 進場時間原本只有「第一次就放成功」才記;被怪打著時走的是「解開動作鎖再放一次」那條路,沒記到 → g_fld_t 是 0,slot_state 永遠回「持續中」,
+ * 而 my_cast 看到這格不能放就先換別格,也走不到補記 / 清掉的那段。→ 時間在這裡統一補記,超過門檻直接拿掉(不用等玩家再按)。 */
+static void fld_watch(unsigned char *pl, DWORD now) {
+    static DWORD last; int i, gap = last && now - last > 300 ? (int)(now - last) : 0; last = now; if (!g_fld_watch || !g_fld_max) return;      /* gap:中間暫停(選單)的時間不算 */
+    __try { for (i = 0; i < g_slot_n; i++) { int id = g_slot_id[i], el; if (id <= 0 || id >= FLD_N) continue;
+        if (!fld_has(pl, id)) { g_fld_t[id] = 0; continue; }
+        if (!g_fld_t[id]) { g_fld_t[id] = now; continue; }
+        g_fld_t[id] += gap; if ((int)(now - g_fld_t[id]) < 0) g_fld_t[id] = now;
+        el = (int)(now - g_fld_t[id]); if (el <= (fld_long(id) ? g_fld_max_long : g_fld_max)) continue;
+        ((void (__fastcall *)(void *, int, int))0x442d30)(pl, 0, id); g_fld_t[id] = 0; g_fld_fix_n++; mlog("field: move %d stuck on field %d ms -> removed by watch (%d this run)", id, el, g_fld_fix_n);
+    } } __except (EXCEPTION_EXECUTE_HANDLER) { }
 }
 /* 每格現在能不能放(Kirin 2026-12-17:放不出來要自動換下一招、不能放要有 disable 的樣子)。
  * 0 = 能放;1 = 冷卻中;2 = 持續中(同一招還在場上,原作不給再放;卡住超過門檻的 my_cast 會拿掉 → 算能放);3 = 內力不夠;4 = 空格 */
@@ -1140,14 +1153,14 @@ static void air_watch(unsigned char *pl, DWORD now) {
     static DWORD last; int held;
     if (g_air_t && now - last > 300) g_air_t += now - last;      /* 中間停過(選單 / 暫停)→ 那段不算 */
     last = now;
-    held = I32(pl, 0x188) > 2000 || (I32(pl, 0x1c) > 0 && !(I32(pl, 0x7c) & 0x10));
+    held = I32(pl, 0x188) > 2000 || (I32(pl, 0x1c) > 0 && (!(I32(pl, 0x7c) & 0x10) || I32(pl, 0x188) <= 0));      /* 鎖已經歸零、人還在空中也算(重力開著時正常 1 秒內落地;站在不能走的格子上方時高度會卡住) */
     if (!held || !g_air_ms) { g_air_t = 0; return; }
     if (!g_air_t) { g_air_t = now; return; }
     if ((int)(now - g_air_t) < g_air_ms) return;
     g_air_fix_n++;
     mlog("air watch: lead held %d ms (lock188=%d kind184=%d act=%d/%d z1c=%d f7c=%08x cmd=%d) -> put back on the ground (%d this run)",
         (int)(now - g_air_t), I32(pl, 0x188), I32(pl, 0x184), I32(pl, 0xb0), I32(pl, 0xb4), I32(pl, 0x1c), I32(pl, 0x7c), I32(pl, 0x134), g_air_fix_n);
-    I32(pl, 0x1c) = 0; I32(pl, 0x34) = 0; I32(pl, 0x7c) |= 0x10;
+    I32(pl, 0x1c) = 0; I32(pl, 0x34) = 0; I32(pl, 0x7c) |= 0x10; I32(pl, 0x100) &= ~0x10000000;
     if (I32(pl, 0x188) > 1) I32(pl, 0x188) = 1;      /* 下一幀倒數到 0 → 依 +0x184 收招(種類 4 = 0x443320 回站立 / 接著走) */
     g_air_t = 0;
 }
@@ -1173,7 +1186,7 @@ static void auto_tick(unsigned char **t, unsigned char *pl, DWORD now) {
         if (I32(sb, 0x58) < I32(sb, 0x5c)) { I32(sb, 0x58) += g_mp_regen; if (I32(sb, 0x58) > I32(sb, 0x5c)) I32(sb, 0x58) = I32(sb, 0x5c); }
     }
     if (g_mpfill) I32(sb, 0x58) = I32(sb, 0x5c);      /* 測試:內力補滿 */
-    air_watch(pl, now);
+    air_watch(pl, now); fld_watch(pl, now);
     if (g_manual) { if (g_bot) bot_tick(t, pl, sb, now); return; }      /* 原作操作:模組不自動放招、不自動普攻 */
     if ((int)(now - g_auto_next) < 0) return;
     g_auto_next = now + 200;
@@ -2308,6 +2321,9 @@ static void cmd_tick(void) {
         else if (!strncmp(line, "field", 5)) { unsigned char *p_ = lead_obj(); int *b_, *e_; if (p_) { b_ = *(int **)(p_ + 0x1d8); e_ = *(int **)(p_ + 0x1dc); for (; b_ && b_ < e_; b_++) mlog("  on field: move %d for %d ms", *b_, *b_ > 0 && *b_ < FLD_N && g_fld_t[*b_] ? (int)(GetTickCount() - g_fld_t[*b_]) : -1); } }
         else if (sscanf(line, "castfix %i", &a) == 1) { g_castfix = a; mlog("castfix=%d (refused %d, lock broken %d)", a, g_refuse_n, g_lockbreak_n); }
         else if (sscanf(line, "bot %i", &a) == 1) { g_bot = a; mlog("bot=%d (attack orders %d, right clicks %d)", a, g_bot_atk, g_bot_rc); }
+        else if (sscanf(line, "fldwatch %i", &a) == 1) { g_fld_watch = a; mlog("field watch %d", a); }      /* 測試:0 = 舊行為 */
+        else if (sscanf(line, "fldstick %i", &a) == 1) { unsigned char *pl_ = lead_obj(); if (pl_ && a > 0 && a < FLD_N) __try { if (!fld_has(pl_, a)) ((void (__fastcall *)(void *, int, int))0x442b60)(pl_, 0, a); g_fld_t[a] = 0; mlog("fldstick %d: on field %d", a, fld_has(pl_, a)); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("fldstick: fault"); } }      /* 測試:重現「腳本中斷、進場時間沒記到」 */
+        else if (!strncmp(line, "slotstate", 9)) { unsigned char *pl_ = lead_obj(); int i_; char o_[96] = ""; for (i_ = 0; pl_ && i_ < g_slot_n; i_++) sprintf(o_ + strlen(o_), " %d:%d", g_slot_id[i_], slot_state(pl_, i_, GetTickCount())); mlog("slotstate%s", o_); }      /* 0 可放 1 冷卻 2 持續中 3 內力 */
         else if (sscanf(line, "manual %i", &a) == 1) { g_manual = a; mlog("manual mode=%d", a); }
         else if (sscanf(line, "castunlock %i", &a) == 1) { g_cast_unlock = a; mlog("cast unlock after %d ms", a); }
         else if (sscanf(line, "rghitcap %i %i", &a, &b) >= 1) { g_hitcap = a; if (b) g_dpscap = b; mlog("hit cap %d%% per-second cap %d%%", g_hitcap, g_dpscap); }
