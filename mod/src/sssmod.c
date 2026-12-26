@@ -562,6 +562,42 @@ static void wasd_patch(int on) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("wasd patch: fault"); }
 }
 static int slot_state(unsigned char *pl, int s, DWORD now); static int slot_next_ready(unsigned char *pl, int from, DWORD now, int *list_idx); static const wchar_t *cast_blocked(unsigned char *pl);
+/* ---- 解圍(空白鍵;玩家回報 2026-12-26「被圍毆持續硬直、無法放招」,Tide #357)------------------
+ * 解開受創僵直、把身邊的怪推開並打斷、g_brk_inv ms 內不扣血也不再僵直;冷卻 g_brk_cd ms。
+ * 不用原作的迷蹤步 0x4474e0:它只有素還真(stat+8 == 1)能用、僵直中被 0x446cf0 擋下,而且會進跳躍鏈。空中 / 出招腳本中不碰動作鎖,只推怪 + 免傷。 */
+static int g_brk_req, g_brk_cd = 8000, g_brk_inv = 1200, g_brk_n; static DWORD g_brk_t, g_brk_until; static int g_brk_used;
+static int enemy_alive(unsigned char *o); static void toast(const wchar_t *s);
+static int brk_left(void) { int l; if (!g_brk_used) return 0; l = g_brk_cd - (int)(surv_ms() - g_brk_t); return l > 0 ? l : 0; }
+static int brk_inv(void) { return g_surv && g_brk_used && (int)(surv_ms() - g_brk_until) < 0; }      /* 用局內時間算:選單暫停不吃掉冷卻 / 免傷 */
+static void brk_reset(void) { g_brk_req = g_brk_used = g_brk_n = 0; }
+static void (__fastcall *g_brk_stag)(void *, int);
+static void __fastcall brk_stag_hook(void *o, int edx_) { if (brk_inv() && o == (void *)lead_obj()) return; g_brk_stag(o, 0); }
+static void brk_unlock(unsigned char *pl) {      /* 受創僵直 → 下一幀由原作收招回站立 */
+    if (I32(pl, 0x1c) > 0 || (I32(pl, 0xb0) >= 0xc && I32(pl, 0xb0) <= 0x10) || !lock_breakable(pl)) return;
+    if (I32(pl, 0xb4) == 0x13) I32(pl, 0xb4) = 0;
+    if (I32(pl, 0xb0) == 0x13 || I32(pl, 0x188) > 1) { I32(pl, 0x184) = 4; I32(pl, 0x188) = 1; }
+}
+static void brk_tick(unsigned char **t, unsigned char *pl) {
+    int i, n = 0, stun = I32(pl, 0xb0) == 0x13, px = I32(pl, 0x14) >> 16, py = I32(pl, 0x18) >> 16; unsigned char *st = *(unsigned char **)(pl + 0xac);
+    if (brk_inv() && stun) brk_unlock(pl);
+    if (!g_brk_req) return;
+    g_brk_req = 0;
+    if (brk_left() > 0) return;
+    g_brk_used = 1; g_brk_t = surv_ms(); g_brk_until = g_brk_t + g_brk_inv; g_brk_n++;
+    __try {
+        brk_unlock(pl);
+        for (i = 1; i < OBJ_SLOTS; i++) if (enemy_alive(t[i])) {
+            unsigned char *o = t[i]; double dx = (I32(o, 0x14) >> 16) - px, dy = (I32(o, 0x18) >> 16) - py, d = sqrt(dx * dx + dy * dy * 2); int x, y;
+            if (d > 120) continue;
+            if (d < 1) { dx = 1; dy = 0; d = 1; }
+            x = px + (int)(dx / d * 150); y = py + (int)(dy / d * 150);
+            if (((int (__fastcall *)(void *, int, int *, int *, int, int, int))0x454bb0)(st, 0, &x, &y, (~I32(o, 0x100) >> 28) & 1, I32(o, 0x194), 40) & 0xff) obj_setpos(o, x, y);
+            if (g_brk_stag) g_brk_stag(o, 0); else ((void (__fastcall *)(void *, int))0x446d50)(o, 0);
+            n++;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("breakout: fault %08x", GetExceptionCode()); }
+    toast(L"解圍!"); mlog("BREAKOUT #%d: stunned=%d pushed %d enemies", g_brk_n, stun, n);
+}
 static void surv_tick(void) {
     unsigned char **t, *pl, *sb; DWORD now; int alive, n, k, i;
     if (!g_surv || v1_paused()) return;
@@ -617,6 +653,7 @@ static void surv_tick(void) {
             if (hp_ <= g_hpbuf || hp_ > real_max + g_hpbuf) hp_ = g_last_hp > g_hpbuf ? g_last_hp : real_max + g_hpbuf;
             I32(sb, 0x50) = hp_;
         } else real_max = mx;
+        if (brk_inv() && g_last_hp && hp_ < g_last_hp) { hp_ = g_last_hp; I32(sb, 0x50) = hp_; }      /* 解圍後短暫免傷 */
         cap_ = real_max * g_hitcap / 100;
         if (g_hitcap > 0 && g_last_hp && cap_ > 0 && g_last_hp - hp_ > cap_) { if (g_last_hp - hp_ > g_maxhit) g_maxhit = g_last_hp - hp_; g_capped++; hp_ = g_last_hp - cap_; I32(sb, 0x50) = hp_; }
         {   /* 每秒受傷上限:一秒內最多掉命上限的 g_dpscap%(頭目連續放招,每一下都不大但很密,實測命 995 的主角 13 秒倒下) */
@@ -627,6 +664,7 @@ static void surv_tick(void) {
         g_last_hp = hp_;
     }
     if (sb && I32(sb, 0x54) > 0 && I32(sb, 0x50) <= g_hpbuf) { if (g_rg) rg_finish(0, "dead"); else surv_end("dead"); return; }
+    brk_tick(t, pl);
     chase_tick(t, pl, now);
     clone_tick(t, pl, now);
     count_objs();
@@ -830,6 +868,7 @@ static void recalc_keep(unsigned char *sb) {
 }
 static int g_save[7], g_saved;                  /* 開始時主角的 命上限 / 內上限 / 攻 / 防 / 武器 / 速度,結束還原 */
 static unsigned char *lead_obj(void);
+static void brk_hook_install(void);
 static void v1_reset(void) {
     unsigned char *pl = lead_obj(), *sb = pl ? *(unsigned char **)(pl + 0x1a4) : NULL;
     if (!g_snap_on) snap_take();
@@ -848,7 +887,7 @@ static void v1_reset(void) {
         if (g_rg) { I32(sb, 0x5c) = I32(sb, 0x5c) * g_mp_maxx / 100; if (I32(sb, 0x5c) > 999) I32(sb, 0x5c) = 999; I32(sb, 0x58) = I32(sb, 0x5c); g_mp_regen = g_mp_regen_rg; mlog("rogue mp: max %d regen %d/s, move cost x%d%% (cap %d)", I32(sb, 0x5c), g_mp_regen, g_mp_cost_pct, g_mp_cost_cap); }
     }
     g_lv = 1; g_xp = 0; g_xp_next = 5; g_xp_kills0 = 0; g_menu = 0; g_pause_ms = 0;
-    if (sb) slots_init(sb); cast_hook_install(); atk_hook_install(); fld_reset(pl);
+    if (sb) slots_init(sb); cast_hook_install(); atk_hook_install(); fld_reset(pl); brk_reset(); brk_hook_install();
     g_sw_n = g_sw_hit = g_sw_kill = g_sw_miss = g_sw_slide = 0; memset(&g_mv, 0, sizeof g_mv);
     memset(g_upg_lv, 0, sizeof g_upg_lv); g_rank_n = 0; g_wasd = 0; g_evo_nmap = 0; g_sel_slot = 0; g_hot_saved = 0; wasd_patch(!g_manual);
     g_cast_ms = 4000; g_mp_regen = g_rg ? g_mp_regen_rg : 3; g_hp_regen = 2; g_cast_n = g_atk_n = 0; g_weapon_i = 0;
@@ -1031,6 +1070,12 @@ static void *hook_inline(unsigned char *fn, void *hook, int n) {     /* n = 開�
     return t;
 }
 static const unsigned char CAST_HEAD[] = { 0x8b, 0x44, 0x24, 0x04, 0x56, 0x8b, 0xf1, 0x50 };   /* mov eax,[esp+4] / push esi / mov esi,ecx / push eax */
+static void brk_hook_install(void) {
+    static const unsigned char head[] = { 0x56, 0x8b, 0xf1, 0x6a, 0x13 };      /* 受創打斷 0x446d50:push esi / mov esi,ecx / push 0x13 */
+    if (g_brk_stag) return;
+    if (memcmp((void *)0x446d50, head, sizeof head)) { mlog("breakout: 0x446d50 already changed, stun not blocked"); return; }
+    *(void **)&g_brk_stag = hook_inline((unsigned char *)0x446d50, (void *)brk_stag_hook, sizeof head);
+}
 static void cast_hook_install(void) {
     unsigned char *fn = (unsigned char *)0x446e80;
     if (g_cast_tramp) return;
@@ -1150,10 +1195,11 @@ static int g_bot, g_bot_atk, g_bot_rc, g_mpfill;
  * (玩家回報 2026-12-04,葉小釵般若懺,Tide #315)。→ 這種狀態超過 g_air_ms 就放回地面、鎖改 1 讓原作 0x442390 自己叫收招。 */
 static DWORD g_air_t; static int g_air_ms = 5000, g_air_fix_n;
 static void air_watch(unsigned char *pl, DWORD now) {
-    static DWORD last; int held;
+    static DWORD last; int held, chain;
     if (g_air_t && now - last > 300) g_air_t += now - last;      /* 中間停過(選單 / 暫停)→ 那段不算 */
     last = now;
-    held = I32(pl, 0x188) > 2000 || (I32(pl, 0x1c) > 0 && (!(I32(pl, 0x7c) & 0x10) || I32(pl, 0x188) <= 0));      /* 鎖已經歸零、人還在空中也算(重力開著時正常 1 秒內落地;站在不能走的格子上方時高度會卡住) */
+    chain = (I32(pl, 0xb0) >= 0x19 && I32(pl, 0xb0) <= 0x1b) || (I32(pl, 0x184) >= 5 && I32(pl, 0x184) <= 7);      /* 還在跳躍鏈(起跳 / 空中 / 落地) */
+    held = I32(pl, 0x188) > 2000 || (I32(pl, 0x188) <= 0 && chain) || (I32(pl, 0x1c) > 0 && (!(I32(pl, 0x7c) & 0x10) || I32(pl, 0x188) <= 0));      /* 鎖已經歸零、人還在空中也算(重力開著時正常 1 秒內落地;站在不能走的格子上方時高度會卡住) */
     if (!held || !g_air_ms) { g_air_t = 0; return; }
     if (!g_air_t) { g_air_t = now; return; }
     if ((int)(now - g_air_t) < g_air_ms) return;
@@ -1161,6 +1207,7 @@ static void air_watch(unsigned char *pl, DWORD now) {
     mlog("air watch: lead held %d ms (lock188=%d kind184=%d act=%d/%d z1c=%d f7c=%08x cmd=%d) -> put back on the ground (%d this run)",
         (int)(now - g_air_t), I32(pl, 0x188), I32(pl, 0x184), I32(pl, 0xb0), I32(pl, 0xb4), I32(pl, 0x1c), I32(pl, 0x7c), I32(pl, 0x134), g_air_fix_n);
     I32(pl, 0x1c) = 0; I32(pl, 0x34) = 0; I32(pl, 0x7c) |= 0x10; I32(pl, 0x100) &= ~0x10000000;
+    if (I32(pl, 0x188) <= 0 && chain) { I32(pl, 0x184) = 4; I32(pl, 0x188) = 1; }      /* 鎖早就歸零、動作卻停在跳躍鏈:沒有人會再叫收招 → 補一次「回站立」(舊版只把人放回地面,動作還停在空中 → 照樣不能動;Tide #357) */
     if (I32(pl, 0x188) > 1) I32(pl, 0x188) = 1;      /* 下一幀倒數到 0 → 依 +0x184 收招(種類 4 = 0x443320 回站立 / 接著走) */
     g_air_t = 0;
 }
@@ -1653,12 +1700,11 @@ static void draw_overlay(HDC dc) {
         DWORD ms = g_surv ? surv_ms() : g_surv_end_ms;
         static DWORD frozen;
         if (g_menu) ms = frozen; else frozen = ms;
-        if (g_rg) n = _snwprintf(buf, 160, L"倖存者 %02u:%02u / 10:00  擊殺 %d  Lv %d  經驗 %d/%d  錢 +%d",
-                       ms / 60000, ms / 1000 % 60, g_surv_kills, g_lv, g_xp, g_xp_next, rg_money_now());
-        else n = _snwprintf(buf, 160, L"倖存者 %02u:%02u  第 %d 波  擊殺 %d  Lv %d  經驗 %d/%d",
+        n = 0;
+        if (!g_rg) n = _snwprintf(buf, 160, L"倖存者 %02u:%02u  第 %d 波  擊殺 %d  Lv %d  經驗 %d/%d",
                        ms / 60000, ms / 1000 % 60, g_surv_wave, g_surv_kills, g_lv, g_xp, g_xp_next);
         SetTextColor(dc, g_surv ? RGB(255, 80, 80) : RGB(255, 255, 255));
-        TextOutW(dc, 4, 24, buf, n);
+        if (n > 0) TextOutW(dc, 4, 24, buf, n);      /* 一局(Roguelite)的資訊在下方夥伴那格(rg_draw) */
         if (g_surv_over) {
             n = _snwprintf(buf, 160, L"結束!存活 %u 秒  擊殺 %d   (F9 收起)", ms / 1000, g_surv_kills);
             TextOutW(dc, 120, 60, buf, n);
@@ -2321,6 +2367,10 @@ static void cmd_tick(void) {
         else if (!strncmp(line, "field", 5)) { unsigned char *p_ = lead_obj(); int *b_, *e_; if (p_) { b_ = *(int **)(p_ + 0x1d8); e_ = *(int **)(p_ + 0x1dc); for (; b_ && b_ < e_; b_++) mlog("  on field: move %d for %d ms", *b_, *b_ > 0 && *b_ < FLD_N && g_fld_t[*b_] ? (int)(GetTickCount() - g_fld_t[*b_]) : -1); } }
         else if (sscanf(line, "castfix %i", &a) == 1) { g_castfix = a; mlog("castfix=%d (refused %d, lock broken %d)", a, g_refuse_n, g_lockbreak_n); }
         else if (sscanf(line, "bot %i", &a) == 1) { g_bot = a; mlog("bot=%d (attack orders %d, right clicks %d)", a, g_bot_atk, g_bot_rc); }
+        else if (!strncmp(line, "breakout", 8)) { g_brk_req = 1; if (strstr(line, "now")) g_brk_used = 0; }      /* 測試:按解圍;breakout now = 不管冷卻 */
+        else if (sscanf(line, "storyguard %i", &a) == 1) { g_story_guard = a; mlog("story guard %d (reads masked %d)", a, rg_story_n); }      /* 0 = 舊行為 */
+        else if (sscanf(line, "storyflag %i %i", &a, &b) == 2) { unsigned char *gs_ = GAME_GS; if (gs_) __try { ((void (__fastcall *)(void *, int, int, int))0x457d00)(gs_, 0, a, b); mlog("storyflag %d = %d", a, ((int (__fastcall *)(void *, int, int))0x457d70)(gs_, 0, a) & 0xff); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("storyflag: fault"); } }      /* 測試:改記憶體裡的主線旗標(不要存檔) */
+        else if (sscanf(line, "landstuck %i", &a) == 1) { unsigned char *p_ = lead_obj(); if (p_) { ((void (__fastcall *)(void *, int, int))0x440bb0)(p_, 0, 0x1b); I32(p_, 0xb0) = 0x1b; I32(p_, 0x184) = a; I32(p_, 0x188) = 0; I32(p_, 0x1c) = 0; mlog("landstuck: landing action with no lock"); } }      /* 測試:停在落地動作、鎖已歸零 */
         else if (sscanf(line, "fldwatch %i", &a) == 1) { g_fld_watch = a; mlog("field watch %d", a); }      /* 測試:0 = 舊行為 */
         else if (sscanf(line, "fldstick %i", &a) == 1) { unsigned char *pl_ = lead_obj(); if (pl_ && a > 0 && a < FLD_N) __try { if (!fld_has(pl_, a)) ((void (__fastcall *)(void *, int, int))0x442b60)(pl_, 0, a); g_fld_t[a] = 0; mlog("fldstick %d: on field %d", a, fld_has(pl_, a)); } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("fldstick: fault"); } }      /* 測試:重現「腳本中斷、進場時間沒記到」 */
         else if (!strncmp(line, "slotstate", 9)) { unsigned char *pl_ = lead_obj(); int i_; char o_[96] = ""; for (i_ = 0; pl_ && i_ < g_slot_n; i_++) sprintf(o_ + strlen(o_), " %d:%d", g_slot_id[i_], slot_state(pl_, i_, GetTickCount())); mlog("slotstate%s", o_); }      /* 0 可放 1 冷卻 2 持續中 3 內力 */
@@ -2510,6 +2560,8 @@ static BOOL WINAPI my_peek(MSG *m, HWND h, UINT a, UINT b, UINT rm) {
     BOOL r = g_orig_peek(m, h, a, b, rm);
     if (!r) g_peek_idle_sec++;
     /* 原作在訊息迴圈裡自己把 WM_KEYDOWN 的掃描碼記進 0x4c78a0(0x46f240),熱鍵都看那張表 → 一局中 Q(換戰友)/ E(收放戰友)在這裡先改成 WM_NULL,原作就看不到。 */
+    if (r && m && (rm & PM_REMOVE) && g_surv && !g_menu && !rg_ui && (m->message == WM_KEYDOWN || m->message == WM_KEYUP) && (m->wParam == VK_SPACE || (m->wParam == VK_PROCESSKEY && ((m->lParam >> 16) & 0xff) == 0x39))) {      /* 空白鍵 = 解圍(輸入法開著時認掃描碼) */
+        if (m->message == WM_KEYDOWN && !(m->lParam & 0x40000000)) g_brk_req = 1; m->message = WM_NULL; }
     if (r && m && (rm & PM_REMOVE) && g_surv && g_manual && !g_menu && (m->message == WM_KEYDOWN || m->message == WM_KEYUP)) {
         const char *q = m->wParam ? strchr(MAN_KEYS, (int)m->wParam) : NULL;
         if (q) { g_key_blocked++; m->message = WM_NULL; }

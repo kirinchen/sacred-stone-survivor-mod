@@ -219,10 +219,22 @@ static void __fastcall rg_movie(void *app, int edx_, const char *name) {
     ((void (__fastcall *)(void *, int, const char *))0x422eb0)(app, 0, name);
 }
 static void rg_movie_hook(void) { static int done; if (!done) { done = 1; rg_patch_call(0x43ec1c, 0x422eb0, (void *)rg_movie); } }      /* 選單一打開就要裝(標題畫面還沒開過局) */
+/* 果報谷內部一(45)的進場腳本會看主線旗標:58 開、61 關 → 一進場就播 Story571(主角被收走操作、走位等對話),再生出傲笑紅塵(角色 74),
+ * 打倒牠 → objectLose1 → Story574 用腳本內建 54 直接載入劇情圖(果報之谷,骨皮先生出來講話)—— 不經過上面三支換圖請求,擋不到(玩家回報 2026-12-26,Tide #357)。
+ * 物件 1001 的出場、主角倒下(object0001OnDeath)也看同一組旗標。→ 倖存者在這張圖時,腳本讀旗標 58–63 一律回 0(= 還沒演到那段),存檔裡的旗標不動。
+ * 腳本讀旗標 = 內建 137(0x43ed50)→ 0x457d70;只換這一個呼叫點,原作自己讀旗標(地圖版本等)照舊。其他 10 張倖存者地圖的腳本沒有進場劇情。 */
+static int g_story_guard = 1, rg_story_n;
+static int __fastcall rg_flag_read(void *gs, int edx_, int flag) {
+    if (g_story_guard && flag >= 58 && flag <= 63 && rg_state >= RG_GOTO && rg_state <= RG_RESULT && RG_MAPS[rg_map].stage == 45) {
+        int v = ((int (__fastcall *)(void *, int, int))0x457d70)(gs, 0, flag) & 0xff;
+        if (v && rg_story_n++ < 12) mlog("story guard: script read flag %d (= %d) -> 0", flag, v);
+        return 0; }
+    return ((int (__fastcall *)(void *, int, int))0x457d70)(gs, 0, flag);
+}
 static void rg_hooks(void) {
     static int done; if (done) return; done = 1;
     rg_patch_call(0x440b27, 0x477650, (void *)rg_anim_find); rg_patch_call(0x440be1, 0x477650, (void *)rg_anim_find);
-    rg_movie_hook();
+    rg_movie_hook(); rg_patch_call(0x43ed5c, 0x457d70, (void *)rg_flag_read);
     rg_tramp_gw = rg_hook_head8((unsigned char *)0x419980, (void *)rg_hook_gw);
     rg_tramp_xy = rg_hook_head8((unsigned char *)0x4198a0, (void *)rg_hook_xy);
     rg_tramp_ex = rg_hook_head8((unsigned char *)0x419a40, (void *)rg_hook_ex);
@@ -551,6 +563,9 @@ static void rg_before_goto(void) {      /* map_tick 真的送出換圖請求前�
         if (!*(void **)(gs + 0x44 + 4 * k)) { ((void (__fastcall *)(void *, int, int))0x459b80)(gs, 0, k); if (*(void **)(gs + 0x44 + 4 * k)) rg_recruited |= 1 << k; mlog("lead: recruited slot %d -> %p", k, *(void **)(gs + 0x44 + 4 * k)); }
         if (*(void **)(gs + 0x44 + 4 * k)) I32(gs, 0x14) = k; else mlog("lead: slot %d has no stat block, staying with slot %d", k, I32(gs, 0x14));
         { unsigned char *sb_ = *(unsigned char **)(gs + 0x44 + 4 * I32(gs, 0x14));
+          /* 沒回原圖就換主角再開一局(結算 → 選單 → 換角色 → 開始):先把上一個主角的 AI 還回去,再關新主角的。
+           * 舊版只記第一個 → 新主角的隊友 AI 沒關,會自己走、自己放招,跟玩家搶操作(實測葉小釵 → 傲笑紅塵,Tide #357) */
+          if (rg_ai_sb && rg_ai_sb != sb_) { I32(rg_ai_sb, 0x80) = rg_ai_saved; mlog("lead ai: previous lead restored %d", rg_ai_saved); rg_ai_sb = NULL; }
           if (sb_ && I32(sb_, 0x80) && !rg_ai_sb) { rg_ai_sb = sb_; rg_ai_saved = I32(sb_, 0x80); I32(sb_, 0x80) = 0; mlog("lead ai: off (was %d)", rg_ai_saved); } }
         gs[0xa4] = 0;      /* 這局不帶存檔的夥伴(夥伴由 3 選 1 加入)。🔴 不能把 gs+0x18(選定的夥伴)改成 -1:換圖時原作 HUD 拿它查頭像,實測當掉 → HUD 右邊那格由模組蓋掉重畫 */
     } __except (EXCEPTION_EXECUTE_HANDLER) { mlog("rg_before_goto: fault %08x", GetExceptionCode()); }
@@ -961,11 +976,16 @@ static void rg_draw(HDC dc) {
         {   /* HUD 右邊那格(原作的夥伴欄,還畫著存檔裡的夥伴)蓋掉,改畫這一局的夥伴 */
             unsigned char *po = rg_pt_obj(), *psb = po ? *(unsigned char **)(po + 0x1a4) : NULL;
             rg_box(dc, 406, 392, 588, 479, RGB(49, 57, 66), RGB(90, 100, 110));
-            if (psb) { int hp = I32(psb, 0x50), mx = I32(psb, 0x54), fw; if (hp < 0) hp = 0; if (mx < 1) mx = 1; fw = hp * 150 / mx; if (fw > 150) fw = 150;
-                chr_name(rg_pt_chr, nm, 48); _snwprintf(buf, 200, L"夥伴 %s  Lv %d", nm, rg_pt_lv); rg_text(dc, 416, 400, RGB(160, 255, 160), buf);
-                rg_box(dc, 416, 428, 568, 440, RGB(20, 10, 10), RGB(0, 0, 0)); if (fw > 0) rg_box(dc, 417, 429, 417 + fw, 439, RGB(230, 40, 20), RGB(230, 40, 20));
-                _snwprintf(buf, 200, L"命 %d / %d", hp, mx); rg_text(dc, 416, 446, RGB(255, 255, 255), buf);
-            } else { rg_text(dc, 416, 412, RGB(170, 170, 170), rg_pt_chr ? L"夥伴:倒下了" : L"夥伴:沒帶"); if (!rg_pt_chr) rg_text(dc, 416, 436, RGB(140, 140, 140), L"(在角色頁指定)"); }
+            if (psb) { int hp = I32(psb, 0x50), mx = I32(psb, 0x54), fw; if (hp < 0) hp = 0; if (mx < 1) mx = 1; fw = hp * 166 / mx; if (fw > 166) fw = 166;
+                chr_name(rg_pt_chr, nm, 48); _snwprintf(buf, 200, L"%s Lv%d  %d/%d", nm, rg_pt_lv, hp, mx); rg_text(dc, 414, 394, RGB(160, 255, 160), buf);
+                rg_box(dc, 414, 414, 582, 422, RGB(20, 10, 10), RGB(0, 0, 0)); if (fw > 0) rg_box(dc, 415, 415, 415 + fw, 421, RGB(230, 40, 20), RGB(230, 40, 20));
+            } else rg_text(dc, 414, 400, RGB(170, 170, 170), rg_pt_chr ? L"夥伴:倒下了" : L"夥伴:沒帶(角色頁指定)");
+            /* 這局的時間 / 等級 / 擊殺 / 錢:原本是畫面上方一條紅字,會擋到怪(玩家回報 2026-12-26,Tide #357)→ 收進這一格 */
+            _snwprintf(buf, 200, L"時間 %02u:%02u / 10:00", ms / 60000, ms / 1000 % 60); rg_text(dc, 414, 425, RGB(255, 210, 120), buf);
+            _snwprintf(buf, 200, L"Lv %d  經驗 %d/%d", g_lv, g_xp, g_xp_next); rg_text(dc, 414, 442, RGB(255, 255, 255), buf);
+            _snwprintf(buf, 200, L"擊殺 %d  錢 +%d", g_surv_kills, rg_money_now()); rg_text(dc, 414, 459, RGB(255, 255, 255), buf);
+            {   int left_ = brk_left(); if (left_ > 0) _snwprintf(buf, 200, L"空白鍵 解圍 %.1f 秒", left_ / 1000.0); else wcscpy(buf, L"空白鍵 解圍 可用");
+                SetBkMode(dc, OPAQUE); SetBkColor(dc, RGB(0, 0, 0)); rg_text(dc, 474, 372, left_ > 0 ? RGB(160, 160, 160) : RGB(120, 255, 120), buf); SetBkMode(dc, TRANSPARENT); }
         }
         {   /* 主角的命墊高了 g_hpbuf → 把原作 HUD 的命條和數字蓋掉,畫真正的命 */
             unsigned char *gs_ = GAME_GS, *pl_ = gs_ ? *(unsigned char **)(gs_ + 8) : NULL, *sb_ = pl_ ? *(unsigned char **)(pl_ + 0x1a4) : NULL;
